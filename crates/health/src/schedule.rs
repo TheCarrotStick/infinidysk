@@ -94,13 +94,30 @@ impl Health {
     }
 
     /// Does the most urgent due piece of health work; `false` when none is due or an
-    /// import is running, which gets the connections first.
+    /// import is running, which gets the connections first. Media analysis runs only
+    /// when no work a person waits on is due: a probe backlog must not delay a repair.
     pub async fn step(&self) -> Result<bool, Error> {
         if (self.importing)() {
             return Ok(false);
         }
         let mut writing = Some(self.db.write_permit().await);
-        if let Some(analyzer) = &self.analyzer
+        let settings = *self.settings.borrow();
+        let mut due = self
+            .db
+            .due_health_work(now_ms(), settings.enabled, 1)
+            .await?;
+        // The work a person waits on goes before the analysis backlog: a repair under
+        // way or asked for, a hidden follow-up, a suspect confirmation, a playback
+        // report — the scheduler's own most urgent classes. Probes only enrich files
+        // that play, so routine checks and never-checked files still yield to them.
+        let urgent = due.first().is_some_and(|(_, s)| {
+            matches!(
+                s.state,
+                HealthState::Repairing | HealthState::Hidden | HealthState::Suspect
+            ) || s.recheck == Recheck::Playback
+        });
+        if !urgent
+            && let Some(analyzer) = &self.analyzer
             && !(self.streaming)()
             && let Some((item, requested)) = self.db.next_media_probe().await?
         {
@@ -108,13 +125,7 @@ impl Health {
                 .await?;
             return Ok(true);
         }
-        let settings = *self.settings.borrow();
-        let Some((item, status)) = self
-            .db
-            .due_health_work(now_ms(), settings.enabled, 1)
-            .await?
-            .pop()
-        else {
+        let Some((item, status)) = due.pop() else {
             return Ok(false);
         };
         let request = status.repair_request;

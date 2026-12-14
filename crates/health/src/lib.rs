@@ -109,6 +109,25 @@ pub enum Analysis {
 /// Analyzes one file's media (§5.7).
 pub type Analyzer = Arc<dyn Fn(Item) -> BoxFuture<'static, Analysis> + Send + Sync>;
 
+/// What removing an item's library links before its re-search found. A profile whose
+/// [`Arr::profile`] needs the link gone ([`infinidysk_arr::Profile::needs_link_gone`])
+/// re-acquires only a file that is gone from disk, so the repair removes the item's
+/// library links first; the binary's hook does the filesystem work.
+#[derive(Clone, Debug)]
+pub enum LinkRemoval {
+    /// The links were removed; the re-search finds the file gone.
+    Removed,
+    /// No library link was there: the file is already gone from the library view, so
+    /// the re-search still finds it gone.
+    NoLink,
+    /// The removal failed; why. The re-search would find the file still present and do
+    /// nothing, so the repair retries the removal instead of searching.
+    Failed(String),
+}
+
+/// Removes the library links of one repaired item before its re-search.
+pub type LinkRemover = Arc<dyn Fn(&Item) -> BoxFuture<'static, LinkRemoval> + Send + Sync>;
+
 pub struct Health {
     db: Db,
     client: Arc<Client>,
@@ -118,6 +137,8 @@ pub struct Health {
     streaming: Arc<dyn Fn() -> bool + Send + Sync>,
     in_use: Box<dyn Fn(ItemId) -> bool + Send + Sync>,
     analyzer: Option<Analyzer>,
+    /// Removes an item's library links before a re-search whose media needs them gone.
+    link_removal: Option<LinkRemover>,
     http: reqwest::Client,
     arr_wait: Duration,
     counters: [AtomicU64; 4],
@@ -164,6 +185,7 @@ impl Health {
             streaming: Arc::new(|| false),
             in_use: Box::new(|_| false),
             analyzer: None,
+            link_removal: None,
             http,
             arr_wait: ARR_WAIT,
             counters: Default::default(),
@@ -194,6 +216,16 @@ impl Health {
     #[must_use]
     pub fn with_in_use(mut self, in_use: impl Fn(ItemId) -> bool + Send + Sync + 'static) -> Self {
         self.in_use = Box::new(in_use);
+        self
+    }
+
+    /// Removes an item's library links before a re-search whose media needs them gone
+    /// (HolyArrs re-acquires only a gone file). The binary wires this; a repair that
+    /// needs the links gone without a hook searches with the file still present, which
+    /// that Arr takes for no action at all.
+    #[must_use]
+    pub fn with_link_removal(mut self, link_removal: LinkRemover) -> Self {
+        self.link_removal = Some(link_removal);
         self
     }
 

@@ -9,6 +9,7 @@ use infinidysk_db::{
     replacements::{Admission, REPLACEMENT_LIMIT, REPLACEMENT_WINDOW_MS},
 };
 
+use crate::LinkRemoval;
 use crate::checks::history_row;
 use crate::{
     Arr, BACKFILLED_KEY, DAY_MS, Error, HOUR_MS, Health, MINUTE_MS, REPAIRED, SUSPECT_RECHECK_MS,
@@ -302,6 +303,10 @@ impl Health {
                         return Ok(Asked::Stopped);
                     }
                 }
+                if arr.profile.needs_link_gone() {
+                    // The link goes first: the re-search re-acquires only a gone file.
+                    self.remove_links(item).await?;
+                }
                 replacement.delete_and_search().await?;
                 Ok(Asked::Deleted(attempt))
             })
@@ -344,6 +349,26 @@ impl Health {
                 // Only a failed write stops without an admission; returned above.
                 None => Ok(()),
             },
+        }
+    }
+
+    /// Removes the library links of `item` before a re-search that needs them gone: such
+    /// a re-search re-acquires only a file that is gone from disk, and health has no
+    /// filesystem of its own, so the binary's hook does the removal. A failed removal
+    /// stops the search — it would find the file still present and take no action — as a
+    /// transient error the repair retries. Finding no link is fine: the file is already
+    /// gone from the library view.
+    async fn remove_links(&self, item: &Item) -> Result<(), arr::Error> {
+        let Some(remover) = &self.link_removal else {
+            tracing::warn!(target: TARGET, path = %item.path, "a re-search needs the library link gone, but no link removal is wired");
+            return Ok(());
+        };
+        match remover(item).await {
+            LinkRemoval::Removed | LinkRemoval::NoLink => Ok(()),
+            LinkRemoval::Failed(reason) => {
+                tracing::warn!(target: TARGET, path = %item.path, reason, "could not remove the library links before a re-search");
+                Err(arr::Error::LinkRemoval(reason))
+            }
         }
     }
 
@@ -422,6 +447,9 @@ impl Health {
             return Ok(Fallback::SearchLimited);
         };
         let sent = async {
+            if arr.profile.needs_link_gone() {
+                self.remove_links(item).await?;
+            }
             pending.delete().await?;
             pending.search().await
         };
@@ -672,6 +700,10 @@ impl Health {
             next_check: Some(now + HOUR_MS),
             ..status
         };
+        // A recorded successor is positive evidence the replacement arrived, even
+        // when the Arr can no longer confirm it: HolyArrs drops the record of a
+        // replaced file, so its owner lookup answers nothing for the old one.
+        let linked_instance = self.db.linked_replacement_instance(item.id).await?;
         let lookup = self.released(writing, self.owner(item)).await?;
         let again = match &lookup {
             Lookup::Found {
@@ -709,6 +741,25 @@ impl Health {
                 } else {
                     format!("{} imported a replacement; its health is unknown", arr.name)
                 };
+                self.record(item, HealthResult::Missing, Repair::Replaced, &message)
+                    .await?;
+                return Ok(self.db.delete_item(item.id).await?);
+            }
+            // The Arr cannot confirm the file — its record of the replaced file is
+            // gone, or it could not be asked — but the recorded successor vouches
+            // for the media, so the file closes now instead of waiting out its hide.
+            (_, _) if linked_instance.is_some() => {
+                self.report_successors(item).await?;
+                tracing::info!(target: TARGET, path = %item.path, "a linked replacement closes the replaced file");
+                let message = self
+                    .arr
+                    .borrow()
+                    .iter()
+                    .find(|a| linked_instance == Some(a.id))
+                    .map_or_else(
+                        || "a replacement was imported".to_owned(),
+                        |a| format!("{} imported a replacement", a.name),
+                    );
                 self.record(item, HealthResult::Missing, Repair::Replaced, &message)
                     .await?;
                 return Ok(self.db.delete_item(item.id).await?);
@@ -860,6 +911,9 @@ impl Health {
         // search failed is then not mistaken for a new replacement.
         self.db.start_fallback(attempt, now).await?;
         let sent = async {
+            if arr.profile.needs_link_gone() {
+                self.remove_links(item).await?;
+            }
             failed.delete().await?;
             failed.search().await
         };

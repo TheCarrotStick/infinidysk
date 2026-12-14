@@ -14,7 +14,9 @@ use axum::Json;
 use axum::extract::{Request, State};
 use infinidysk_core::{ItemId, JobId};
 use infinidysk_db::{Db, Defect, HealthResult, HealthState, Item, JobStatus, Recheck, Repair};
-use infinidysk_health::{Arr, Health, Profile, Settings, Unverified};
+use infinidysk_health::{
+    Analysis, Analyzer, Arr, Health, LinkRemoval, LinkRemover, Profile, Settings, Unverified,
+};
 use infinidysk_nntp::{Articles, Client, Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode};
 use infinidysk_queue::import::{self, Output, Verifier};
 use infinidysk_queue::{Queue, Submission};
@@ -4035,4 +4037,417 @@ async fn a_replacement_requested_for_a_file_with_its_budget_spent_tries_par2() {
         .await
         .unwrap();
     assert!(job.is_some(), "a PAR2 repair was requested");
+}
+
+/// A fake HolyArrs for the repair tests: one show (id 10) whose single episode slot
+/// (id 5) holds library file `file`; `state` is the slot's state when it is located.
+/// The file record reads `missing` — the state a rescan leaves a gone file in, and
+/// what the hand search trusts — so the rescan wait returns at its first read.
+/// Logs every call as `METHOD path` into the shared log, like the Sonarr fake does.
+async fn fake_holyarr(state: &str, file: i64, log: &Log) -> watch::Receiver<Vec<Arr>> {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let log = Arc::clone(log);
+    let state = state.to_owned();
+    let handler = move |req: Request| {
+        let (log, state) = (Arc::clone(&log), state.clone());
+        async move {
+            log.0
+                .lock()
+                .unwrap()
+                .push(format!("{} {}", req.method(), req.uri().path()));
+            Json(match req.uri().path() {
+                "/api/v1/titles/owned" => json!({ "items": [{ "id": 10, "kind": "show" }] }),
+                "/api/v1/titles/10/episodes" => json!({ "episodes": [{ "slots": [{
+                    "id": 5,
+                    "version_id": 100,
+                    "state": state,
+                    "file_id": file,
+                    "file": {
+                        "ID": file,
+                        "RelativePath": "Show/Season 1/S01E01.mkv",
+                        "State": "missing"
+                    }
+                }] }] }),
+                "/api/v1/downloads" => json!({ "downloads": [] }),
+                "/api/v1/titles/10/rescan" => json!({ "job_id": 1 }),
+                "/api/v1/titles/10/search" => json!({ "job_ids": [1] }),
+                _ => json!({}),
+            })
+        }
+    };
+    let app = axum::Router::new().fallback(handler);
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    let (_tx, arr) = watch::channel(vec![Arr {
+        id: uuid::Uuid::nil(),
+        name: "holyarr".to_owned(),
+        profile: Profile::HolyArr,
+        url,
+        api_key: "k".to_owned(),
+    }]);
+    arr
+}
+
+/// A fresh database with one video imported, `file` recorded as the HolyArrs library
+/// file the Arr holds for it, and the item set to repairing. The returned server backs
+/// the health client the repair never reads.
+async fn holyarr_setup(file: i64) -> (LoopbackServer, Db, Item, JobId) {
+    let (articles, len) = mkv("holyarr-repair");
+    let server = LoopbackServer::start(articles.clone()).await.unwrap();
+    let (db, item, job) = import(&server, &articles, len).await;
+    db.record_owner(
+        uuid::Uuid::nil(),
+        item.id,
+        Some(file),
+        "/tv/Show/S01E01.mkv",
+        Some(job),
+    )
+    .await
+    .unwrap();
+    let (_, mut status) = db.health(item.id).await.unwrap().unwrap();
+    status.state = HealthState::Repairing;
+    status.next_check = Some(0);
+    db.set_health(item.id, &status, Recheck::None)
+        .await
+        .unwrap();
+    (server, db, item, job)
+}
+
+/// A link-removal hook that logs `HOOK` into the shared log and answers `outcome`.
+fn holyarr_hook(log: &Log, outcome: LinkRemoval) -> LinkRemover {
+    let log = Arc::clone(log);
+    Arc::new(move |_item: &Item| {
+        let log = Arc::clone(&log);
+        let outcome = outcome.clone();
+        Box::pin(async move {
+            log.0.lock().unwrap().push("HOOK".to_owned());
+            outcome
+        })
+    })
+}
+
+#[tokio::test]
+async fn a_holyarr_repair_removes_the_library_link_before_searching() {
+    let log: Log = Arc::default();
+    let (server, db, item, _) = holyarr_setup(7).await;
+    let arr = fake_holyarr("in_library", 7, &log).await;
+    let (_settings_tx, settings) = watch::channel(Settings::default());
+    let health = Health::new(db.clone(), client(&server), arr, settings)
+        .unwrap()
+        .with_arr_wait(Duration::ZERO)
+        .with_link_removal(holyarr_hook(&log, LinkRemoval::Removed));
+    assert!(health.step().await.unwrap());
+    assert_eq!(
+        log.0.lock().unwrap().clone(),
+        [
+            "GET /api/v1/titles/owned".to_owned(),
+            "GET /api/v1/titles/10/episodes".to_owned(),
+            // Underway reads the slot's downloads, then the plan reads them again.
+            "GET /api/v1/downloads".to_owned(),
+            "GET /api/v1/downloads".to_owned(),
+            "HOOK".to_owned(),
+            // HolyArrs flips its file record only on a rescan: the rescan goes, the
+            // poll sees the record missing, and only then does the search go.
+            "POST /api/v1/titles/10/rescan".to_owned(),
+            "GET /api/v1/titles/10/episodes".to_owned(),
+            "POST /api/v1/titles/10/search".to_owned(),
+        ]
+    );
+    let (_, status) = db.health(item.id).await.unwrap().unwrap();
+    assert_eq!(status.state, HealthState::Hidden);
+}
+
+#[tokio::test]
+async fn a_holyarr_slot_already_moving_is_not_asked_and_keeps_its_link() {
+    let log: Log = Arc::default();
+    let (server, db, item, _) = holyarr_setup(7).await;
+    let arr = fake_holyarr("downloading", 7, &log).await;
+    let (_settings_tx, settings) = watch::channel(Settings::default());
+    let health = Health::new(db.clone(), client(&server), arr, settings)
+        .unwrap()
+        .with_arr_wait(Duration::ZERO)
+        .with_link_removal(holyarr_hook(&log, LinkRemoval::Removed));
+    assert!(health.step().await.unwrap());
+    // The slot is already moving: nothing is asked, the hook is never reached, and the
+    // in-flight import is not broken.
+    assert_eq!(
+        log.0.lock().unwrap().clone(),
+        [
+            "GET /api/v1/titles/owned".to_owned(),
+            "GET /api/v1/titles/10/episodes".to_owned(),
+        ]
+    );
+    let (_, status) = db.health(item.id).await.unwrap().unwrap();
+    assert_eq!(status.state, HealthState::Hidden);
+}
+
+#[tokio::test]
+async fn a_holyarr_link_removal_failure_retries_without_searching() {
+    let log: Log = Arc::default();
+    let (server, db, item, _) = holyarr_setup(7).await;
+    let arr = fake_holyarr("in_library", 7, &log).await;
+    let (_settings_tx, settings) = watch::channel(Settings::default());
+    let health = Health::new(db.clone(), client(&server), arr, settings)
+        .unwrap()
+        .with_arr_wait(Duration::ZERO)
+        .with_link_removal(holyarr_hook(
+            &log,
+            LinkRemoval::Failed("the folder is busy".to_owned()),
+        ));
+    assert!(health.step().await.unwrap());
+    let logged = log.0.lock().unwrap().clone();
+    // The search would find the file still present and do nothing, so it is not sent;
+    // the removal is retried instead.
+    assert_eq!(logged.iter().filter(|call| *call == "HOOK").count(), 1);
+    assert!(!logged.iter().any(|call| call.contains("/search")));
+    let (_, status) = db.health(item.id).await.unwrap().unwrap();
+    assert_eq!(status.state, HealthState::Repairing, "the repair retries");
+}
+
+#[tokio::test]
+async fn a_holyarr_link_already_gone_is_searched_anyway() {
+    let log: Log = Arc::default();
+    let (server, db, item, _) = holyarr_setup(7).await;
+    let arr = fake_holyarr("in_library", 7, &log).await;
+    let (_settings_tx, settings) = watch::channel(Settings::default());
+    let health = Health::new(db.clone(), client(&server), arr, settings)
+        .unwrap()
+        .with_arr_wait(Duration::ZERO)
+        .with_link_removal(holyarr_hook(&log, LinkRemoval::NoLink));
+    assert!(health.step().await.unwrap());
+    assert_eq!(
+        log.0.lock().unwrap().clone(),
+        [
+            "GET /api/v1/titles/owned".to_owned(),
+            "GET /api/v1/titles/10/episodes".to_owned(),
+            "GET /api/v1/downloads".to_owned(),
+            "GET /api/v1/downloads".to_owned(),
+            "HOOK".to_owned(),
+            // The record already reads missing: the rescan is still sent (idempotent)
+            // and the first poll returns at once.
+            "POST /api/v1/titles/10/rescan".to_owned(),
+            "GET /api/v1/titles/10/episodes".to_owned(),
+            "POST /api/v1/titles/10/search".to_owned(),
+        ]
+    );
+    let (_, status) = db.health(item.id).await.unwrap().unwrap();
+    assert_eq!(status.state, HealthState::Hidden);
+}
+
+/// Unix milliseconds now, for seeding due times.
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis()
+        .try_into()
+        .unwrap()
+}
+
+/// An analyzer that records each file it is asked about and reads nothing.
+fn recording_analyzer(calls: Arc<Mutex<Vec<ItemId>>>) -> Analyzer {
+    Arc::new(move |item: Item| {
+        let calls = Arc::clone(&calls);
+        Box::pin(async move {
+            calls.lock().unwrap().push(item.id);
+            Analysis::Unsupported("the test analyzer reads nothing".to_owned())
+        })
+    })
+}
+
+#[tokio::test]
+async fn a_playback_report_goes_before_a_pending_analysis() {
+    let (articles, len) = mkv("probe-yields-playback");
+    let server = LoopbackServer::start(articles.clone()).await.unwrap();
+    let (db, item, _) = import(&server, &articles, len).await;
+    db.request_media_probe(item.id, now_ms()).await.unwrap();
+    db.request_recheck(item.id, Recheck::Playback)
+        .await
+        .unwrap();
+    let calls: Arc<Mutex<Vec<ItemId>>> = Arc::default();
+    let (_arr_tx, arr) = watch::channel(Vec::new());
+    let (_settings_tx, settings) = watch::channel(Settings::default());
+    let health = Health::new(db.clone(), client(&server), arr, settings)
+        .unwrap()
+        .with_analyzer(recording_analyzer(Arc::clone(&calls)));
+    assert!(health.step().await.unwrap());
+    assert!(
+        calls.lock().unwrap().is_empty(),
+        "the playback report ran, not the analysis"
+    );
+    let (_, status) = db.health(item.id).await.unwrap().unwrap();
+    assert_eq!(status.recheck, Recheck::None, "the report was handled");
+    assert!(
+        db.media_probe(item.id)
+            .await
+            .unwrap()
+            .requested_at
+            .is_some(),
+        "the analysis request waits"
+    );
+}
+
+#[tokio::test]
+async fn a_hidden_follow_up_goes_before_a_pending_analysis() {
+    let (articles, len) = mkv("probe-yields-hidden");
+    let server = LoopbackServer::start(articles.clone()).await.unwrap();
+    let (db, item, _) = import(&server, &articles, len).await;
+    db.request_media_probe(item.id, now_ms()).await.unwrap();
+    // A second file, hidden while its replacement is awaited, on its own server.
+    let (articles2, len2) = mkv("probe-yields-hidden-second");
+    let server2 = LoopbackServer::start(articles2.clone()).await.unwrap();
+    let queue = Queue::new(db.clone(), client(&server2));
+    queue.set_verifier(Arc::new(FirstCheck));
+    queue.update_rules(|r| r.check_percent = 5);
+    let submission = Submission {
+        file_name: "job2.nzb",
+        category: "tv",
+        priority: 0,
+        post_processing: 0,
+    };
+    queue
+        .enqueue(&submission, &nzb(&articles2, len2, "b.mkv"))
+        .await
+        .unwrap();
+    assert!(queue.process_next().await);
+    let second = db
+        .item_by_path("/content/tv/job2/job2.mkv")
+        .await
+        .unwrap()
+        .unwrap();
+    let now = now_ms();
+    let (_, mut status) = db.health(second.id).await.unwrap().unwrap();
+    status.state = HealthState::Hidden;
+    status.hidden_until = Some(now + 3_600_000);
+    status.next_check = Some(0);
+    db.set_health(second.id, &status, Recheck::None)
+        .await
+        .unwrap();
+    let calls: Arc<Mutex<Vec<ItemId>>> = Arc::default();
+    let (_arr_tx, arr) = watch::channel(Vec::new());
+    let (_settings_tx, settings) = watch::channel(Settings::default());
+    let health = Health::new(db.clone(), client(&server), arr, settings)
+        .unwrap()
+        .with_analyzer(recording_analyzer(Arc::clone(&calls)));
+    assert!(health.step().await.unwrap());
+    let (_, status) = db.health(second.id).await.unwrap().unwrap();
+    assert_eq!(status.state, HealthState::Hidden);
+    assert!(
+        status.next_check.is_some_and(|t| t > now),
+        "the follow-up ran and rescheduled"
+    );
+    assert!(
+        calls.lock().unwrap().is_empty(),
+        "the analysis waited for the follow-up"
+    );
+    assert!(
+        db.media_probe(item.id)
+            .await
+            .unwrap()
+            .requested_at
+            .is_some(),
+        "the analysis request waits"
+    );
+}
+
+#[tokio::test]
+async fn a_never_checked_file_yields_to_a_pending_analysis() {
+    let (articles, len) = mkv("probe-first-routine");
+    let server = LoopbackServer::start(articles.clone()).await.unwrap();
+    let (db, item, _) = import(&server, &articles, len).await;
+    db.request_media_probe(item.id, now_ms()).await.unwrap();
+    let (_, mut status) = db.health(item.id).await.unwrap().unwrap();
+    status.next_check = Some(0);
+    db.set_health(item.id, &status, Recheck::None)
+        .await
+        .unwrap();
+    let calls: Arc<Mutex<Vec<ItemId>>> = Arc::default();
+    let (_arr_tx, arr) = watch::channel(Vec::new());
+    let (_settings_tx, settings) = watch::channel(Settings::default());
+    let health = Health::new(db.clone(), client(&server), arr, settings)
+        .unwrap()
+        .with_analyzer(recording_analyzer(Arc::clone(&calls)));
+    assert!(health.step().await.unwrap());
+    assert_eq!(
+        calls.lock().unwrap().as_slice(),
+        &[item.id][..],
+        "the analysis ran ahead of the routine check"
+    );
+    let (_, status) = db.health(item.id).await.unwrap().unwrap();
+    assert_eq!(
+        status.state,
+        HealthState::Unchecked,
+        "the routine check has not run yet"
+    );
+}
+
+#[tokio::test]
+async fn a_linked_replacement_closes_a_hidden_file_whose_arr_record_is_gone() {
+    let (articles, len) = mkv("linked-closeout");
+    let server = LoopbackServer::start(articles.clone()).await.unwrap();
+    let (db, item, _) = import(&server, &articles, len).await;
+    // The repair's attempt, as HolyArrs leaves it: no grab wait, the slot charged.
+    let instance = uuid::Uuid::new_v4();
+    let now = now_ms();
+    assert!(matches!(
+        db.begin_replacement(item.id, &item.path, instance, "episode", &[101], true, now)
+            .await
+            .unwrap(),
+        infinidysk_db::replacements::Admission::Allowed { .. }
+    ));
+    // The import is recorded after the attempt, as the adoption webhook does.
+    let successor = ItemId::new();
+    let linked = db
+        .link_replacement(instance, "episode", &[101], successor, now + 1000, "job")
+        .await
+        .unwrap();
+    assert!(
+        linked.iter().any(|r| r.item == item.id),
+        "the attempt linked at adoption: {linked:?}"
+    );
+    // The file is hidden, its wait not yet expired; the Arr answers nothing for it.
+    let (_, mut status) = db.health(item.id).await.unwrap().unwrap();
+    status.state = HealthState::Hidden;
+    status.hidden_until = Some(now + 3_600_000);
+    status.next_check = Some(0);
+    db.set_health(item.id, &status, Recheck::None)
+        .await
+        .unwrap();
+    let (_arr_tx, arr) = watch::channel(Vec::new());
+    let (_settings_tx, settings) = watch::channel(Settings::default());
+    let health = Health::new(db.clone(), client(&server), arr, settings).unwrap();
+    assert!(health.step().await.unwrap());
+    assert!(
+        db.item(item.id).await.unwrap().is_none(),
+        "the linked replacement closed the replaced file"
+    );
+}
+
+#[tokio::test]
+async fn an_unlinked_hidden_file_stays_hidden_until_its_wait_ends() {
+    let (articles, len) = mkv("unlinked-stays");
+    let server = LoopbackServer::start(articles.clone()).await.unwrap();
+    let (db, item, _) = import(&server, &articles, len).await;
+    let now = now_ms();
+    let (_, mut status) = db.health(item.id).await.unwrap().unwrap();
+    status.state = HealthState::Hidden;
+    status.hidden_until = Some(now + 3_600_000);
+    status.next_check = Some(0);
+    db.set_health(item.id, &status, Recheck::None)
+        .await
+        .unwrap();
+    let (_arr_tx, arr) = watch::channel(Vec::new());
+    let (_settings_tx, settings) = watch::channel(Settings::default());
+    let health = Health::new(db.clone(), client(&server), arr, settings).unwrap();
+    assert!(health.step().await.unwrap());
+    let (_, status) = db.health(item.id).await.unwrap().unwrap();
+    assert_eq!(
+        status.state,
+        HealthState::Hidden,
+        "nothing linked: it stays"
+    );
+    assert!(
+        status.next_check.is_some_and(|t| t > now),
+        "the follow-up rescheduled"
+    );
 }
