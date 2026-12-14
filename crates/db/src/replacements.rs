@@ -1021,6 +1021,17 @@ impl Db {
         Ok(on!(self, pool => sqlx::query_scalar(sql).bind(item.0).fetch_one(pool).await?))
     }
 
+    /// The instance of the newest attempt that recorded a successor for `item`, if any.
+    /// A recorded successor is positive evidence the replacement arrived, even when the
+    /// Arr can no longer confirm it: HolyArrs drops the record of a replaced file, so
+    /// its owner lookup answers nothing for the old one.
+    pub async fn linked_replacement_instance(&self, item: ItemId) -> Result<Option<Uuid>, Error> {
+        let sql = "SELECT instance_id FROM replacement_attempts \
+                   WHERE item_id = $1 AND successor IS NOT NULL \
+                   ORDER BY created_at DESC LIMIT 1";
+        Ok(on!(self, pool => sqlx::query_scalar(sql).bind(item.0).fetch_optional(pool).await?))
+    }
+
     /// The first conclusive health check result of `item`, kept by
     /// [`Self::report_replacement`] and [`Db::finish_health`].
     pub async fn replacement_result(&self, item: ItemId) -> Result<Option<HealthResult>, Error> {
