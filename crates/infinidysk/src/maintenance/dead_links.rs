@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use infinidysk_arr::Arr;
 use infinidysk_arr::library::{self as arr_library, Media, MediaFile};
+use infinidysk_arr::{Profile, holyarr};
 use infinidysk_core::ItemId;
 use infinidysk_db::{Db, now_ms};
 use tokio_util::sync::CancellationToken;
@@ -146,7 +147,25 @@ impl Maintenance {
         let http = self.parts.discovery.http();
         let wanted: HashSet<&Path> = dead.iter().map(|l| l.path.as_path()).collect();
         let mut listed: HashMap<PathBuf, Vec<(Arr, MediaFile)>> = HashMap::new();
+        // HolyArrs lists files per title through its own API, so its dead links are matched
+        // from `library_files` and re-acquired through a hand slot search, not a conversion.
+        let mut holyarr_files: HashMap<PathBuf, Vec<(Arr, i64)>> = HashMap::new();
         let arrs = crate::app::arr_instances(&settings.arr_instances);
+        for arr in arrs.iter().filter(|arr| arr.profile == Profile::HolyArr) {
+            let files = holyarr::library_files(http, arr)
+                .await
+                .map_err(|e| Stop::Reason(format!("{} did not answer: {e}", arr.name)))?;
+            for file in files {
+                if let Some(local) = library::local(dirs, &file.path)
+                    && wanted.contains(local.as_path())
+                {
+                    holyarr_files
+                        .entry(local)
+                        .or_default()
+                        .push((arr.clone(), file.id));
+                }
+            }
+        }
         for arr in arrs.into_iter().filter(arr_library::converts) {
             let files = arr_library::media_files(http, &arr)
                 .await
@@ -174,6 +193,13 @@ impl Maintenance {
                     .into_iter()
                     .flatten()
                     .map(|(arr, _)| arr.name.clone())
+                    .chain(
+                        holyarr_files
+                            .get(&l.path)
+                            .into_iter()
+                            .flatten()
+                            .map(|(arr, _)| arr.name.clone()),
+                    )
                     .collect(),
             })
             .collect();
@@ -262,6 +288,50 @@ impl Maintenance {
                         path = %arr_file.path,
                         reason = %error,
                         "could not remove the Arr's record of a dead library link"
+                    ),
+                }
+            }
+            // HolyArrs re-acquires a gone file by hand-searching its slot: locate the slot by
+            // the library file id, then rescan and wait for the record to read missing, then
+            // search. There is no per-file delete, and the new import replaces the old file.
+            // The shared search limit is the health repair's; this is targeted maintenance,
+            // so it is not reserved here.
+            for (arr, file_id) in holyarr_files.get(&link.path).into_iter().flatten() {
+                match holyarr::slot_of_file(http, arr, *file_id).await {
+                    Ok(Some(slot)) => {
+                        // A wait that runs out skips this search — the next run
+                        // or a look-again backstops it, and the run goes on.
+                        match holyarr::rescan_then_search(
+                            http,
+                            arr,
+                            slot.title_id,
+                            slot.slot_id,
+                            &slot.kind,
+                        )
+                        .await
+                        {
+                            Ok(()) => info!(
+                                target: TARGET,
+                                arr = %arr.name,
+                                path = %file.path,
+                                "re-searched a HolyArrs slot for a dead library link"
+                            ),
+                            Err(error) => warn!(
+                                target: TARGET,
+                                arr = %arr.name,
+                                path = %file.path,
+                                reason = %error,
+                                "could not re-search a HolyArrs slot for a dead library link"
+                            ),
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => warn!(
+                        target: TARGET,
+                        arr = %arr.name,
+                        path = %file.path,
+                        reason = %error,
+                        "could not locate a HolyArrs slot for a dead library link"
                     ),
                 }
             }

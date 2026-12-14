@@ -47,6 +47,8 @@ pub enum ArrProfile {
     Chaptarr,
     Whisparr,
     Sportarr,
+    /// HolyArrs: one app for shows, movies and music; we reach its native API.
+    HolyArr,
 }
 
 impl ArrInstance {

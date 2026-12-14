@@ -6,7 +6,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 
 use infinidysk_arr::inventory::{self, LibraryFile};
-use infinidysk_arr::{Arr, Import};
+use infinidysk_arr::{Arr, Import, Profile};
 use infinidysk_core::{ItemId, ItemKind, JobId};
 use infinidysk_db::{ArrOwner, Db, now_ms};
 use serde::{Deserialize, Serialize};
@@ -276,7 +276,12 @@ impl Discovery {
         };
         let moves = moved(&owners, &files);
         let backfill = !files.is_empty() && !categories.is_empty();
-        let imports = if backfill || !moves.is_empty() {
+        // HolyArrs adopts imports through its signed webhooks and fills file ids from
+        // its native library walk by path; it has no Servarr-style import history, and
+        // asking for one 404s and skips this whole reconciliation.
+        let imports = if arr.profile == Profile::HolyArr {
+            Vec::new()
+        } else if backfill || !moves.is_empty() {
             infinidysk_arr::all_imports(&self.http, arr)
                 .await
                 .map_err(|e| e.to_string())?

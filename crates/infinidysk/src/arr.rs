@@ -6,6 +6,7 @@
 mod queue;
 mod reconcile;
 mod webhook;
+mod webhook_holyarr;
 
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -436,6 +437,11 @@ impl Discovery {
                 Some(key) if sab::same(key.as_bytes(), sab_key.as_bytes()) => ArrBinding::Verified,
                 Some(_) => ArrBinding::Other,
                 None if arr.profile == Profile::Sportarr => ArrBinding::Unverified,
+                // HolyArrs masks the client's secret; the marked-url inline test below
+                // proves the binding the way a Servarr probe does.
+                None if arr.profile == Profile::HolyArr => {
+                    self.probe_holyarr(arr, client.id, sab_key).await
+                }
                 None => self.probe(arr, client.id).await,
             };
             clients.push((client, binding));
@@ -469,6 +475,34 @@ impl Discovery {
     async fn probe(&self, arr: &Arr, id: i64) -> ArrBinding {
         let pending = self.probes.start();
         let sent = arr::probe(&self.http, arr, id, &pending.marker()).await;
+        if pending.arrived() {
+            return ArrBinding::Verified;
+        }
+        if let Err(error) = sent {
+            tracing::debug!(arr = %arr.name, reason = %error, "download client probe failed");
+        }
+        ArrBinding::Unverified
+    }
+
+    /// Proves a HolyArrs download client reaches us: it tests the saved client against
+    /// a marked url inline (saving nothing) with our SAB key, so the version check
+    /// arriving here is the evidence.
+    async fn probe_holyarr(&self, arr: &Arr, id: i64, sab_key: &str) -> ArrBinding {
+        let pending = self.probes.start();
+        let marker = pending.marker();
+        let sent = async {
+            let (name, url) = arr::holyarr::downloader(&self.http, arr, id).await?;
+            arr::holyarr::probe(
+                &self.http,
+                arr,
+                id,
+                &name,
+                &format!("{}/{marker}", url.trim_end_matches('/')),
+                sab_key,
+            )
+            .await
+        }
+        .await;
         if pending.arrived() {
             return ArrBinding::Verified;
         }

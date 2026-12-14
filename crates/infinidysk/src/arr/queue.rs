@@ -66,6 +66,11 @@ impl Discovery {
                 continue;
             }
             for (arr, ours) in known {
+                // HolyArrs has no Servarr-shaped queue to read; its import outcomes
+                // arrive with its webhook (see arr_queue::reads).
+                if !arr_queue::reads(&arr) {
+                    continue;
+                }
                 let (issues, completeness) = if ours.is_empty() {
                     (Vec::new(), None)
                 } else {

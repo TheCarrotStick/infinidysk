@@ -16,6 +16,7 @@ mod handoff;
 pub mod healthcheck;
 pub mod instance;
 mod library;
+mod link_removal;
 mod listener;
 pub mod logs;
 mod maintenance;

@@ -494,8 +494,13 @@ pub async fn serve_with(
     queue.set_handoff(Arc::clone(&handoff) as _);
     let analyzes = crate::probe::available(&boot.ffprobe).await;
     let worker = start_worker(&queue, health_rx.clone(), analyzes);
+    // Media whose re-search re-acquires only a gone file gets the library link removed
+    // before the search is sent; the hook reaches the converter and settings once they
+    // are loaded below.
+    let link_removal = Arc::new(crate::link_removal::Hook::default());
     let health = Health::new(db.clone(), Arc::clone(&client), arr_rx, health_rx)
         .context("setting up health checks")?;
+    let health = health.with_link_removal(link_removal.remover());
     let (health, busy) = gate_health(health, &queue, &vfs, analyzes, boot);
     let health_task = {
         let health = Arc::clone(&health);
@@ -658,6 +663,9 @@ pub async fn serve_with(
         })
         .await,
     );
+    link_removal
+        .set(Arc::clone(&library), Arc::clone(&config))
+        .await;
     let library_task = tokio::spawn(Arc::clone(&library).run());
     let repair_task = if infinidysk_core::experiment("par2-repair") {
         let publisher = crate::repair::Publisher::new(Arc::clone(&repairs), Arc::clone(&vfs))?;
@@ -1334,6 +1342,7 @@ pub(crate) fn to_arr(a: &config::ArrInstance) -> Arr {
             config::ArrProfile::Chaptarr => Profile::Chaptarr,
             config::ArrProfile::Whisparr => Profile::Whisparr,
             config::ArrProfile::Sportarr => Profile::Sportarr,
+            config::ArrProfile::HolyArr => Profile::HolyArr,
         },
         url: a.url.clone(),
         api_key: a.api_key.0.clone(),

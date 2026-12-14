@@ -39,6 +39,10 @@ pub fn router(discovery: Arc<Discovery>) -> Router {
             "/api/v1/arr/{id}/webhook",
             post(receive).layer(DefaultBodyLimit::max(MAX_BODY)),
         )
+        .route(
+            "/api/v1/arr/{id}/webhook-holyarr",
+            post(super::webhook_holyarr::receive_holyarr).layer(DefaultBodyLimit::max(MAX_BODY)),
+        )
         .with_state(discovery)
 }
 
@@ -89,7 +93,7 @@ async fn receive(
 }
 
 /// Why a delivery did not apply.
-enum Failure {
+pub(super) enum Failure {
     /// Try again later.
     Retry(String),
     /// Never applies.
@@ -147,7 +151,14 @@ impl Discovery {
                 );
             }
         };
-        let url = format!("{base}/api/v1/arr/{}/webhook", arr.id);
+        // HolyArrs takes its deliveries on its own route: signed alerts, not Servarr
+        // notification bodies.
+        let hook_path = if arr.profile == arr::Profile::HolyArr {
+            "webhook-holyarr"
+        } else {
+            "webhook"
+        };
+        let url = format!("{base}/api/v1/arr/{}/{}", arr.id, hook_path);
         let install = self.install_id().await.map_err(|e| e.to_string())?;
         let hook = Hook {
             name: &format!("infinidysk-{install}"),
@@ -357,6 +368,9 @@ impl Discovery {
     }
 
     async fn apply(&self, db: &Db, arr: &Arr, body: &[u8]) -> Result<(), Failure> {
+        if arr.profile == arr::Profile::HolyArr {
+            return self.apply_holyarr(db, arr, body).await;
+        }
         let event = webhook::parse(body).map_err(|e| Failure::Drop(e.to_string()))?;
         match event {
             Event::Test | Event::Ignored => {}
@@ -415,7 +429,7 @@ impl Discovery {
     /// Records `arr` as the owner of the items of job `job` it imported as `files` for
     /// `media`. A single file is linked to the files recent automatic replacements of that
     /// media removed (health policy §7.4).
-    async fn adopt(
+    pub(super) async fn adopt(
         &self,
         db: &Db,
         arr: &Arr,
