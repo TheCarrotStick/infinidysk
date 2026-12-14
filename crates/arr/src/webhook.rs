@@ -4,7 +4,7 @@
 use reqwest::Method;
 use serde_json::{Value, json};
 
-use crate::{Api, Arr, Error, Profile, Session, fetch, library, send};
+use crate::{Api, Arr, Error, Profile, Session, fetch, holyarr, library, send};
 
 /// A library file an Arr reports.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -179,6 +179,11 @@ pub struct Hook<'a> {
 /// Creates or updates the webhook named `hook.name`; saved even when the Arr cannot reach
 /// it yet.
 pub async fn register(http: &reqwest::Client, arr: &Arr, hook: &Hook<'_>) -> Result<(), Error> {
+    if arr.profile == Profile::HolyArr {
+        // HolyArrs takes alerts, not Servarr notifications: one webhook alert carries
+        // the moments we act on, signed with the instance's API key.
+        return holyarr::upsert_alert(http, arr, hook.name, hook.url).await;
+    }
     let s = Session::open(http, arr).await?;
     let list = match s.api {
         Api::Classic => "notification",

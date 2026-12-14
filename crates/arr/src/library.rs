@@ -241,6 +241,9 @@ pub async fn replace_file(
 /// The instance's root folders.
 pub async fn root_folders(http: &reqwest::Client, arr: &Arr) -> Result<Vec<String>, Error> {
     let s = Session::open(http, arr).await?;
+    if arr.profile == Profile::HolyArr {
+        return crate::holyarr::root_folder_paths(&s).await;
+    }
     let roots: Vec<Value> = fetch(s.call(Method::GET, "rootfolder")).await?;
     Ok(roots
         .iter()

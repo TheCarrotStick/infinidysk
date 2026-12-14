@@ -1525,11 +1525,13 @@ name = "infinidysk-arr"
 version = "0.0.0"
 dependencies = [
  "axum",
+ "hmac 0.13.0",
  "infinidysk-core",
  "jiff 1.1.1",
  "reqwest",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
  "thiserror 2.0.21",
  "tokio",
  "tracing",

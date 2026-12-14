@@ -36,16 +36,29 @@ pub struct Import {
 
 /// The media an Arr imported from a download, and the file it holds for it now.
 pub struct Owner {
-    media: Media,
-    imported_path: String,
+    pub(crate) media: Media,
+    pub(crate) imported_path: String,
     /// When the Arr imported it, per its history.
-    imported_at: Option<String>,
+    pub(crate) imported_at: Option<String>,
     /// The Arr's id of the file we recorded it importing, if any.
-    recorded_file: Option<i64>,
-    current: Option<MediaFile>,
+    pub(crate) recorded_file: Option<i64>,
+    pub(crate) current: Option<MediaFile>,
+    /// How the media is repaired: through the Arr's own API, or through HolyArrs'
+    /// native slot search.
+    pub(crate) target: RepairTarget,
 }
 
-enum Media {
+/// How an [`Owner`]'s media is repaired.
+pub(crate) enum RepairTarget {
+    /// Through the Arr's own API: import history, commands, queue and per-file delete.
+    Servarr,
+    /// HolyArrs' title and slot of the media, and the slot's state when we located it.
+    /// HolyArrs is multi-media and repairs through its native slot search rather than a
+    /// [`Shape`].
+    HolyArr(crate::holyarr::HolySlot),
+}
+
+pub(crate) enum Media {
     /// Episode ids, with the series and season of the first one.
     Episodes {
         ids: Vec<i64>,
@@ -83,7 +96,12 @@ async fn shape(http: &reqwest::Client, arr: &Arr) -> Result<Option<Shape>, Error
         } else {
             Shape::Series
         }),
-        Profile::Sportarr => None,
+        // HolyArrs is multi-media (one instance covers shows, movies and music), so it has
+        // no per-arr shape: `owner` and `owner_of_file` dispatch on its profile before this
+        // runs, and repair re-acquires through the native slot search. Sportarr has no
+        // repair yet.
+        // ponytail: Sportarr (own API, no download ids in history) needs a `Shape` of its own.
+        Profile::Sportarr | Profile::HolyArr => None,
     })
 }
 
@@ -227,24 +245,24 @@ impl Record {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct MediaFile {
-    id: i64,
-    path: String,
-    date_added: Option<String>,
+pub(crate) struct MediaFile {
+    pub(crate) id: i64,
+    pub(crate) path: String,
+    pub(crate) date_added: Option<String>,
     /// Radarr's file records name their movie.
     #[serde(default)]
-    movie_id: Option<i64>,
+    pub(crate) movie_id: Option<i64>,
     /// Lidarr's name their album.
     #[serde(default)]
-    album_id: Option<i64>,
+    pub(crate) album_id: Option<i64>,
     /// Lidarr's name their artist too.
     #[serde(default)]
-    artist_id: Option<i64>,
+    pub(crate) artist_id: Option<i64>,
     /// Chaptarr's name their book.
     #[serde(default)]
-    book_id: Option<i64>,
+    pub(crate) book_id: Option<i64>,
     #[serde(default)]
-    author_id: Option<i64>,
+    pub(crate) author_id: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -294,6 +312,11 @@ pub async fn owner(
     dropped: &[String],
     recorded_file: Option<i64>,
 ) -> Result<Option<Owner>, Error> {
+    // HolyArrs is multi-media and its history does not carry download ids, so it locates the
+    // media by the file id we recorded rather than by the download's import paths.
+    if arr.profile == Profile::HolyArr {
+        return crate::holyarr::owner(http, arr, recorded_file).await;
+    }
     let Some(shape) = shape(http, arr).await? else {
         return Ok(None);
     };
@@ -387,6 +410,7 @@ pub async fn owner(
         imported_at,
         recorded_file,
         current,
+        target: RepairTarget::Servarr,
     }))
 }
 
@@ -439,6 +463,10 @@ pub async fn owner_of_file(
     arr: &Arr,
     file: i64,
 ) -> Result<Option<Owner>, Error> {
+    // HolyArrs locates the media by its library file id, scanning owned shows and movies.
+    if arr.profile == Profile::HolyArr {
+        return crate::holyarr::owner(http, arr, Some(file)).await;
+    }
     let Some(shape) = shape(http, arr).await? else {
         return Ok(None);
     };
@@ -499,6 +527,7 @@ pub async fn owner_of_file(
         imported_at: None,
         recorded_file: Some(file),
         current: Some(current),
+        target: RepairTarget::Servarr,
     }))
 }
 
@@ -642,6 +671,12 @@ impl<'a> Replacement<'a> {
         if self.owner.replaced() {
             return Ok(Some(Underway::Imported));
         }
+        // HolyArrs has no download queue to read; a slot already moving through a search or
+        // fetch (its state, a download the slot view names, or a listed download still
+        // fetching it) is the replacement underway.
+        if let RepairTarget::HolyArr(slot) = &self.owner.target {
+            return crate::holyarr::underway(self.s.http, self.s.arr, slot).await;
+        }
         let mut queued = queued(&self.s, self.job, self.owner).await?;
         Ok(match queued.len() {
             0 => None,
@@ -661,6 +696,9 @@ impl<'a> Replacement<'a> {
         let Some(job) = self.job else {
             return Ok(Plan::Search);
         };
+        if matches!(owner.target, RepairTarget::HolyArr(_)) {
+            return crate::holyarr::plan(s, job).await;
+        }
         if !self.wait.is_zero()
             && let Some(since) = resume
         {
@@ -706,6 +744,9 @@ impl<'a> Replacement<'a> {
             Plan::Resume { since } => Ok(Some(since)),
             Plan::Search => Ok(None),
             Plan::Blocklist { grab, since } => {
+                if matches!(self.owner.target, RepairTarget::HolyArr(_)) {
+                    return crate::holyarr::blocklist(&self.s, grab, since).await;
+                }
                 send(
                     self.s
                         .call(Method::POST, &format!("history/failed/{grab}"))
@@ -733,6 +774,11 @@ impl<'a> Replacement<'a> {
     /// Deletes our file and searches its media, the step after [`Self::grabbed`] found
     /// nothing.
     pub async fn delete_and_search(&self) -> Result<(), Error> {
+        // HolyArrs has no per-file delete; a gone file is the re-acquisition trigger and
+        // the new import replaces it, so the step is only the hand slot search.
+        if let RepairTarget::HolyArr(slot) = &self.owner.target {
+            return crate::holyarr::search(&self.s, slot).await;
+        }
         delete(&self.s, self.owner).await?;
         search(&self.s, self.owner).await
     }
@@ -766,11 +812,18 @@ impl FailedReplacement<'_> {
     /// Deletes the owner's file, the first half of the step [`replace`] ends with when the
     /// Arr's own search brings nothing.
     pub async fn delete(&self) -> Result<(), Error> {
+        // HolyArrs has no per-file delete; a gone file is the re-acquisition trigger.
+        if matches!(self.owner.target, RepairTarget::HolyArr(_)) {
+            return Ok(());
+        }
         delete(&self.s, self.owner).await
     }
 
     /// Searches the owner's media, the second half.
     pub async fn search(&self) -> Result<(), Error> {
+        if let RepairTarget::HolyArr(slot) = &self.owner.target {
+            return crate::holyarr::search(&self.s, slot).await;
+        }
         search(&self.s, self.owner).await
     }
 }
@@ -787,6 +840,11 @@ pub async fn resume_search<'a>(
     owner: &'a Owner,
 ) -> Result<Option<FailedReplacement<'a>>, Error> {
     let s = Session::open(http, arr).await?;
+    // HolyArrs has no command list or download queue to read; a slot already moving
+    // through a search or fetch is the Arr searching, so nothing needs sending.
+    if let RepairTarget::HolyArr(slot) = &owner.target {
+        return Ok((!crate::holyarr::moving(slot)).then_some(FailedReplacement { s, owner }));
+    }
     let commands: Vec<Command> = fetch(s.call(Method::GET, "command")).await?;
     if commands.iter().any(|c| searching(&owner.media, c)) || replacing(&s, job, owner).await? {
         return Ok(None);
@@ -809,6 +867,12 @@ pub async fn replacement_failed<'a>(
         return Ok(None);
     }
     let s = Session::open(http, arr).await?;
+    // HolyArrs keeps no grab history to filter by time, so `since_ms` and `job` do not
+    // apply. A slot still moving has a replacement on its way; one that has settled
+    // without the file being replaced means re-acquisition failed, so search again.
+    if let RepairTarget::HolyArr(slot) = &owner.target {
+        return Ok((!crate::holyarr::moving(slot)).then_some(FailedReplacement { s, owner }));
+    }
     let commands: Vec<Command> = fetch(s.call(Method::GET, "command")).await?;
     if commands.iter().any(|c| searching(&owner.media, c)) || replacing(&s, job, owner).await? {
         return Ok(None);
@@ -847,6 +911,15 @@ pub async fn current_download(
     arr: &Arr,
     owner: &Owner,
 ) -> Result<Option<String>, Error> {
+    // HolyArrs' imports name a download by its own id, not by the library file id we
+    // recorded, and its paths are truncated in webhooks, so the download of the file the
+    // slot holds now cannot be tied back reliably. The caller treats an unnamed download
+    // as an unknown outcome rather than guessing.
+    // ponytail: match the slot's current file against an import's placed target path to
+    // name the download that imported it.
+    if matches!(owner.target, RepairTarget::HolyArr(_)) {
+        return Ok(None);
+    }
     let (Some(file), Some(filter)) = (&owner.current, history_filters(owner).into_iter().next())
     else {
         return Ok(None);
@@ -1060,6 +1133,7 @@ mod tests {
                 book_id: None,
                 author_id: None,
             }),
+            target: RepairTarget::Servarr,
         };
         assert!(!owner("2024-05-01T12:00:00.5Z").replaced());
         assert!(owner("2024-06-01T00:00:00Z").replaced());

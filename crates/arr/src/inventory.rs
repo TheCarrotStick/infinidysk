@@ -5,6 +5,7 @@
 use reqwest::Method;
 use serde_json::Value;
 
+use crate::holyarr;
 use crate::{Arr, Error, Profile, Session, fetch, version};
 
 /// Media per `moviefile` request.
@@ -27,6 +28,9 @@ pub async fn files(http: &reqwest::Client, arr: &Arr) -> Result<Option<Vec<Libra
         Profile::Whisparr => crate::whisparr_has_movies(&version),
         Profile::Sonarr | Profile::Lidarr | Profile::Chaptarr => false,
         Profile::Sportarr => return Ok(None),
+        // HolyArrs lists files per title, not flat; its walker lives with the rest
+        // of its API surface.
+        Profile::HolyArr => return holyarr::library_files(http, arr).await.map(Some),
     };
     let s = Session::open(http, arr).await?;
     let mut files = Vec::new();

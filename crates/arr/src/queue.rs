@@ -64,6 +64,18 @@ impl Completeness {
     }
 }
 
+/// Whether the instance has a Servarr-shaped queue for [`queue`] to read. HolyArrs
+/// keeps one downloads queue of its own shape — no per-entry import messages, no
+/// blocklist — so its import outcomes arrive with its webhook and the imports it
+/// keeps, and queue management leaves it alone.
+// ponytail: surfacing HolyArrs' stalled or decision-needing downloads in the
+// instance status would need its phases mapped onto entries; its own UI shows
+// them until then.
+#[must_use]
+pub const fn reads(arr: &Arr) -> bool {
+    !matches!(arr.profile, Profile::HolyArr)
+}
+
 /// What to do with an entry whose import is stuck; the stronger one wins.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Action {
@@ -319,6 +331,20 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn reads_leaves_holyarrs_own_queue_shape_alone() {
+        let arr = |profile| Arr {
+            id: uuid::Uuid::nil(),
+            name: "x".to_owned(),
+            profile,
+            url: "http://x".to_owned(),
+            api_key: "k".to_owned(),
+        };
+        assert!(!reads(&arr(Profile::HolyArr)));
+        assert!(reads(&arr(Profile::Sonarr)));
+        assert!(reads(&arr(Profile::Sportarr)));
+    }
 
     #[test]
     fn cuts_only_where_one_download_can_take_several_records() {

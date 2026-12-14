@@ -1,6 +1,7 @@
 //! HTTP client for the Arr apps: which app answers, which SABnzbd download clients it
 //! holds, and the calls health repair needs.
 
+pub mod holyarr;
 pub mod inventory;
 pub mod library;
 pub mod queue;
@@ -44,13 +45,15 @@ pub enum Profile {
     Chaptarr,
     Whisparr,
     Sportarr,
+    /// HolyArrs: shows, movies and music in one app; its native `/api/v1` API.
+    HolyArr,
 }
 
 impl Profile {
     /// Root of the endpoints we call; Sportarr's are its native ones.
     const fn root(self) -> &'static str {
         match self {
-            Self::Lidarr | Self::Chaptarr => "api/v1",
+            Self::Lidarr | Self::Chaptarr | Self::HolyArr => "api/v1",
             Self::Sportarr => "api",
             Self::Sonarr | Self::Radarr | Self::Whisparr => "api/v3",
         }
@@ -65,6 +68,7 @@ impl Profile {
             Self::Chaptarr => "Chaptarr",
             Self::Whisparr => "Whisparr",
             Self::Sportarr => "Sportarr",
+            Self::HolyArr => "HolyArrs",
         }
     }
 
@@ -74,19 +78,37 @@ impl Profile {
         match self {
             Self::Lidarr => &[Kind::Audio],
             Self::Chaptarr => &[Kind::Book, Kind::Audio],
+            // HolyArrs imports shows, movies and music.
+            Self::HolyArr => &[Kind::Video, Kind::Audio],
             Self::Sonarr | Self::Radarr | Self::Whisparr | Self::Sportarr => &[Kind::Video],
         }
     }
 
     /// Health repair can ask it for a replacement.
     // ponytail: Sportarr (own API, no download ids in history) has no repair; add a
-    // `repair::Shape` for it.
+    // `repair::Shape` for it. HolyArrs is multi-media, so it has no `Shape`: repair branches
+    // on its profile inside `repair` and re-acquires through the native slot search.
     #[must_use]
     pub const fn repairs(self) -> bool {
         matches!(
             self,
-            Self::Sonarr | Self::Radarr | Self::Lidarr | Self::Chaptarr | Self::Whisparr
+            Self::Sonarr
+                | Self::Radarr
+                | Self::Lidarr
+                | Self::Chaptarr
+                | Self::Whisparr
+                | Self::HolyArr
         )
+    }
+
+    /// Whether a re-search of its media only re-acquires a file that is GONE from disk:
+    /// HolyArrs re-acquires a slot only when its copy is gone, and it has no per-file
+    /// delete, so a repair through it removes the item's library link first — the
+    /// dead-links invariant, the link goes first. Every other profile deletes the file
+    /// in the Arr itself.
+    #[must_use]
+    pub const fn needs_link_gone(self) -> bool {
+        matches!(self, Self::HolyArr)
     }
 }
 
@@ -112,6 +134,15 @@ pub enum Error {
     /// Its search of the media still ran when repair stopped waiting.
     #[error("its own search for a replacement is still running")]
     Searching,
+    /// The library link of a file a re-search would replace could not be removed, so
+    /// the re-search would find the file still present and take no action.
+    #[error("the library link could not be removed: {0}")]
+    LinkRemoval(String),
+    /// HolyArrs' file record still read present when its rescan wait ran out: its hand
+    /// search trusts the record, not the disk, so the search would have been a silent
+    /// no-op and was not sent.
+    #[error("its file record still read {0} when the rescan wait ran out")]
+    RescanTimeout(String),
 }
 
 impl Error {
@@ -127,6 +158,10 @@ impl Error {
                     || dropped(e)
             }
             Self::Rejected { status, .. } => status.is_server_error(),
+            // A link that stays is tried again: the removal may succeed next time, and
+            // searching meanwhile would find the file still present. The rescan wait may
+            // simply have run slow: the record can flip by the next try.
+            Self::LinkRemoval(_) | Self::RescanTimeout(_) => true,
             Self::Unexpected(_)
             | Self::WrongApp { .. }
             | Self::Unsupported(_)
@@ -191,6 +226,15 @@ struct SystemStatus {
 
 /// Checks the instance answers as its profile and returns its version.
 pub async fn version(http: &reqwest::Client, arr: &Arr) -> Result<String, Error> {
+    if arr.profile == Profile::HolyArr {
+        // HolyArrs has no system status; its health answer carries the schema number.
+        let health: Value = fetch(request(http, arr, Method::GET, "api/v1/health")).await?;
+        let schema = health["schema"].as_i64().ok_or(Error::WrongApp {
+            expected: arr.profile.app_name(),
+            found: "an app whose health does not answer".to_owned(),
+        })?;
+        return Ok(schema.to_string());
+    }
     let path = match arr.profile {
         Profile::Sportarr => "api/v3/system/status".to_owned(),
         profile => format!("{}/system/status", profile.root()),
@@ -225,6 +269,11 @@ fn whisparr_has_movies(version: &str) -> bool {
 
 /// The SABnzbd download clients the instance holds.
 pub async fn sab_clients(http: &reqwest::Client, arr: &Arr) -> Result<Vec<SabClient>, Error> {
+    if arr.profile == Profile::HolyArr {
+        let s = Session::open(http, arr).await?;
+        let list: Value = fetch(s.call(Method::GET, "downloaders")).await?;
+        return Ok(holyarr::sab_clients(&list));
+    }
     let s = Session::open(http, arr).await?;
     let clients: Vec<Value> = fetch(s.call(Method::GET, "downloadclient")).await?;
     Ok(clients
@@ -356,9 +405,10 @@ pub async fn probe(http: &reqwest::Client, arr: &Arr, id: i64, marker: &str) -> 
 }
 
 /// Asks the Arr to check its download clients now rather than at its next poll. Sportarr
-/// has no such command and polls on its own.
+/// and HolyArrs have no such command and poll on their own (HolyArrs checks every
+/// download client each minute).
 pub async fn refresh_downloads(http: &reqwest::Client, arr: &Arr) -> Result<(), Error> {
-    if arr.profile == Profile::Sportarr {
+    if matches!(arr.profile, Profile::Sportarr | Profile::HolyArr) {
         return Ok(());
     }
     let s = Session::open(http, arr).await?;
@@ -556,6 +606,25 @@ mod tests {
                 assert_eq!(session.call(method, path).build().unwrap().timeout(), None);
             }
         }
+    }
+
+    #[test]
+    fn only_holyarrs_re_search_needs_the_library_link_gone() {
+        for profile in [
+            Profile::Sonarr,
+            Profile::Radarr,
+            Profile::Lidarr,
+            Profile::Chaptarr,
+            Profile::Whisparr,
+            Profile::Sportarr,
+        ] {
+            assert!(
+                !profile.needs_link_gone(),
+                "{profile:?} deletes the file in the Arr itself"
+            );
+        }
+        // HolyArrs re-acquires only a gone file and has no per-file delete.
+        assert!(Profile::HolyArr.needs_link_gone());
     }
 
     #[test]
