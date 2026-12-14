@@ -29,7 +29,7 @@ import {
 type Arr = Schemas["ArrInstance"];
 type ArrStatus = Schemas["ArrInstanceStatus"];
 
-const profiles: Schemas["ArrProfile"][] = ["sonarr", "radarr", "lidarr", "chaptarr", "whisparr", "sportarr"];
+const profiles: Schemas["ArrProfile"][] = ["sonarr", "radarr", "lidarr", "chaptarr", "whisparr", "sportarr", "holyarr"];
 const ports: Record<Schemas["ArrProfile"], number> = {
   sonarr: 8989,
   radarr: 7878,
@@ -37,6 +37,7 @@ const ports: Record<Schemas["ArrProfile"], number> = {
   chaptarr: 8789,
   whisparr: 6969,
   sportarr: 1867,
+  holyarr: 6262,
 };
 /** The product name of an Arr type, the same in every language. */
 const typeName = (p: Schemas["ArrProfile"]) => p[0]!.toUpperCase() + p.slice(1);

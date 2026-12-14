@@ -2110,7 +2110,7 @@ export interface components {
          * @description Arr-specific behavior hangs off this, so new Arr types are additive.
          * @enum {string}
          */
-        ArrProfile: "sonarr" | "radarr" | "lidarr" | "chaptarr" | "whisparr" | "sportarr";
+        ArrProfile: "sonarr" | "radarr" | "lidarr" | "chaptarr" | "whisparr" | "sportarr" | "holyarr";
         /** @description Something in an Arr's queue only the user can settle. */
         ArrQueueIssue: {
             /** @enum {string} */
@@ -4189,7 +4189,7 @@ export interface components {
             /**
              * Format: uuid
              * @description Stable across edits, so masked secrets can be matched back.
-             * @default 01a26501-c9d3-772c-8ff8-7c78f14a93a3
+             * @default 01a27390-f901-76b7-9a8f-f09480931470
              */
             id: string;
             /**
