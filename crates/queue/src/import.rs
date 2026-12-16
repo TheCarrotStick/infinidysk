@@ -48,7 +48,7 @@ pub use inspect::{
 };
 pub use progress::{Progress, Snapshot, Step};
 
-/// Requests in flight per import, across all its steps.
+/// Per-job limit for body reads and verification. Existence STATs share a client window.
 const CONCURRENCY: usize = 16;
 /// Futures one [`join_all`] runs at once: enough to keep every request slot busy.
 const WINDOW: usize = 4 * CONCURRENCY;
@@ -548,8 +548,7 @@ impl Job {
         })
     }
 
-    /// Takes a request slot, traced from now until [`Job::done`].
-    async fn slot(&self) -> (Option<tokio::sync::SemaphorePermit<'_>>, Probe) {
+    fn probe(&self) -> Probe {
         let probe = Probe {
             trace: Some(Arc::new(Trace::new(REQUEST_EVENTS))),
             wait: None,
@@ -560,6 +559,12 @@ impl Job {
             held: Some(Arc::clone(&self.progress.held)),
         };
         probe.step(trace::Step::Queued);
+        probe
+    }
+
+    /// Takes a request slot, traced from now until [`Job::done`].
+    async fn slot(&self) -> (Option<tokio::sync::SemaphorePermit<'_>>, Probe) {
+        let probe = self.probe();
         let slot = self.requests.acquire().await.ok();
         probe.step(trace::Step::Budgeted);
         (slot, probe)
@@ -723,15 +728,19 @@ async fn plan(
         .files
         .iter()
         .zip(firsts)
-        .map(|(file, first)| {
-            let matched = first.as_ref().and_then(|b| {
-                let bytes = file.bytes();
-                let whole_16k = b.len >= 16 << 10 || b.len == b.file_size;
-                if b.offset != 0 || !whole_16k {
-                    return None;
+        .enumerate()
+        .map(|(i, (file, first))| {
+            let head = first.as_ref().map(|_| job.head(&file.segments[0].id));
+            let hash_16k = first.as_ref().zip(head.as_ref()).and_then(|(b, head)| {
+                if b.offset == 0 && (b.len >= HEAD as u64 || b.len == b.file_size) {
+                    Some(infinidysk_par2::hash_16k(head))
+                } else {
+                    par2.split_hashes.get(&i).copied()
                 }
-                let hash = infinidysk_par2::hash_16k(&job.head(&file.segments[0].id));
-                let mut matches = par2.iter().filter(|(_, _, f)| {
+            });
+            let matched = hash_16k.and_then(|hash| {
+                let bytes = file.bytes();
+                let mut matches = par2.files.iter().filter(|(_, _, f)| {
                     f.hash_16k == hash && f.length <= bytes && f.length * 100 >= bytes * 95
                 });
                 let first = matches.next()?;
@@ -749,21 +758,41 @@ async fn plan(
             });
             let name =
                 matched.map_or_else(|| file.name().to_owned(), |(_, _, f, _)| f.name.clone());
-            let kind = match (names::classify(&name), first.as_ref()) {
-                (Kind::Par2, _) => Kind::Par2,
-                (kind, None) => kind,
-                (kind, Some(_)) => match (
-                    kind,
-                    infinidysk_archive::detect(&job.head(&file.segments[0].id)),
-                ) {
-                    (kind @ Kind::Rar { .. }, Some(Format::Rar4 | Format::Rar5)) => kind,
-                    (Kind::Rar { .. }, _) => Kind::Plain,
-                    (Kind::Plain, Some(Format::Rar4 | Format::Rar5)) => Kind::Rar {
-                        set: String::new(),
-                        volume: u32::MAX,
-                    },
-                    (kind, _) => kind,
-                },
+            let kind = match (names::classify(&name), first.as_ref(), head.as_deref()) {
+                (Kind::Par2, _, _) => Kind::Par2,
+                (kind, None, _) | (kind, _, None) => kind,
+                (kind, Some(b), Some(head)) => {
+                    let is_rar = matches!(
+                        infinidysk_archive::detect(head),
+                        Some(Format::Rar4 | Format::Rar5)
+                    );
+                    let protected = matched.is_some()
+                        || (par2.parity[i]
+                            && hash_16k.is_some_and(|hash| {
+                                par2.files.iter().any(|(_, _, f)| {
+                                    f.hash_16k == hash
+                                        && names::classify(&f.name) != Kind::Par2
+                                        && (f.length == b.file_size
+                                            || (file.segments.len() == 1 && f.length == b.len))
+                                })
+                            }));
+                    let is_par2 = !protected && par2.parity[i];
+                    match kind {
+                        Kind::Par2 => Kind::Par2,
+                        Kind::Rar { .. } if is_rar => kind,
+                        Kind::Rar { .. } | Kind::SevenZip { volume: 0, .. } | Kind::Plain
+                            if is_par2 =>
+                        {
+                            Kind::Par2
+                        }
+                        Kind::Rar { .. } => Kind::Plain,
+                        Kind::Plain if is_rar => Kind::Rar {
+                            set: String::new(),
+                            volume: u32::MAX,
+                        },
+                        Kind::Plain | Kind::SevenZip { .. } | Kind::Split { .. } => kind,
+                    }
+                }
             };
             Input {
                 name,

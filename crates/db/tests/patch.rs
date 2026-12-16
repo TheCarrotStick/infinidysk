@@ -1293,13 +1293,15 @@ async fn sibling_changes_before_or_after_settlement_require_a_new_check() {
 async fn additive_migration_keeps_existing_files_and_starts_their_generation_at_zero() {
     for mut fixture in fixtures().await {
         fixture.db.close().await;
-        let old_schema = "DROP TABLE legacy_job_ids;
+        let old_schema = "DROP TABLE cache_pins;
+            DROP TABLE legacy_job_ids;
             DROP TABLE legacy_paths;
             DROP TABLE replacement_reports;
             DROP TABLE replacement_imports;
             DROP TABLE replacement_results;
             DROP TABLE replacement_media;
             DROP TABLE replacement_attempts;
+            ALTER TABLE search_reservations DROP COLUMN reservation_id;
             DROP TABLE unlinked_files;
             DROP INDEX items_parent_folded;
             DROP INDEX items_unfolded;
@@ -1317,6 +1319,7 @@ async fn additive_migration_keeps_existing_files_and_starts_their_generation_at_
             ALTER TABLE blobs DROP COLUMN generation;
             ALTER TABLE items DROP COLUMN blocklist_arr;
             ALTER TABLE items DROP COLUMN blocklist_since;
+            ALTER TABLE items DROP COLUMN reset_repair_request;
             ALTER TABLE items DROP COLUMN repair_request;
             ALTER TABLE items DROP COLUMN last_read_at;
             DROP INDEX items_user_action;
@@ -1567,6 +1570,253 @@ async fn evicting_a_live_repair_rechecks_its_items_and_invalidates_caches() {
     }
 }
 
+#[tokio::test]
+async fn repeated_patch_resets_keep_the_arr_response_but_supersede_checks() {
+    use infinidysk_db::{Finish, HealthState, Recheck};
+
+    for fixture in fixtures().await {
+        let (db, id) = (&fixture.db, fixture.file.id);
+        let repair = patch();
+        assert!(
+            db.publish_patches((), &fixture.source().await, slice::from_ref(&repair))
+                .await
+                .unwrap()
+        );
+        let finish = Finish {
+            from_repair: true,
+            ..Finish::default()
+        };
+        let complete = |status| async move {
+            db.finish_health(id, &status, Recheck::None, Recheck::None, finish)
+                .await
+                .unwrap()
+        };
+        // New requests still supersede a repair that a reset interrupted.
+        assert!(db.request_repair(id, 1).await.unwrap());
+        let (_, first) = db.health(id).await.unwrap().unwrap();
+        db.recheck_missing_repair(repair.id).await.unwrap();
+        assert!(db.request_repair(id, 2).await.unwrap());
+        assert!(!complete(first).await);
+        let (_, second) = db.health(id).await.unwrap().unwrap();
+        db.recheck_missing_repair(repair.id).await.unwrap();
+        assert!(db.report_playback(id, None).await.unwrap());
+        assert!(!complete(second).await);
+
+        assert!(db.request_repair(id, 3).await.unwrap());
+        let (_, mut arr) = db.health(id).await.unwrap().unwrap();
+        assert_eq!(arr.state, HealthState::Repairing);
+        db.recheck_missing_repair(repair.id).await.unwrap();
+        let (_, mut check) = db.health(id).await.unwrap().unwrap();
+        assert_eq!(check.state, HealthState::Unchecked);
+        assert_eq!(db.evict_patch(repair.id).await.unwrap().len(), 1);
+        check.state = HealthState::Healthy;
+        assert!(!db.set_health(id, &check, check.recheck).await.unwrap());
+        db.wake_par2(fixture.nzb, 4).await.unwrap();
+        let (_, late) = db.health(id).await.unwrap().unwrap();
+        arr.state = HealthState::Hidden;
+        assert!(!db.set_health(id, &arr, Recheck::None).await.unwrap());
+        assert!(complete(arr).await);
+        assert!(!complete(arr).await, "the response can only commit once");
+        assert!(!db.set_health(id, &late, late.recheck).await.unwrap());
+        assert_eq!(
+            db.health(id).await.unwrap().unwrap().1.state,
+            HealthState::Hidden
+        );
+        fixture.close().await;
+    }
+}
+
+#[tokio::test]
+async fn playback_after_a_patch_reset_keeps_the_arr_acknowledgment_once() {
+    use infinidysk_db::{
+        Finish, HealthCheck, HealthMetadata, HealthResult, HealthState, Recheck, Repair,
+        replacements::Admission,
+    };
+
+    for suspect in [false, true] {
+        for fixture in fixtures().await {
+            let (db, id) = (&fixture.db, fixture.file.id);
+            let patch = patch();
+            assert!(
+                db.publish_patches((), &fixture.source().await, slice::from_ref(&patch))
+                    .await
+                    .unwrap()
+            );
+            let (arr, other_arr) = (uuid::Uuid::now_v7(), uuid::Uuid::now_v7());
+            let Admission::Allowed { attempt: older, .. } = db
+                .begin_waiting_replacement(id, &fixture.file.path, other_arr, "episode", &[1], 1)
+                .await
+                .unwrap()
+            else {
+                panic!("earlier waiting attempt must be admitted");
+            };
+            if !suspect {
+                assert!(db.request_repair(id, 1).await.unwrap());
+            }
+            let (_, mut response) = db.health(id).await.unwrap().unwrap();
+            let admission = if suspect {
+                // An automatic repair can start at revision zero.
+                assert_eq!(response.repair_request, 0);
+                response.state = HealthState::Repairing;
+                assert!(db.set_health(id, &response, Recheck::None).await.unwrap());
+                db.begin_waiting_replacement(id, &fixture.file.path, arr, "episode", &[1], 2)
+                    .await
+                    .unwrap()
+            } else {
+                db.begin_replacement(id, &fixture.file.path, arr, "episode", &[1], true, 2)
+                    .await
+                    .unwrap()
+            };
+            let Admission::Allowed { attempt, .. } = admission else {
+                panic!("first replacement must be admitted");
+            };
+            if !suspect {
+                db.await_download(attempt, Some("queued")).await.unwrap();
+            }
+            db.evict_patch(patch.id).await.unwrap();
+            let observed = if suspect {
+                let (meta, generation) = db.item_meta_generation(id).await.unwrap().unwrap();
+                Some(HealthMetadata {
+                    id: meta,
+                    generation,
+                    changed: None,
+                })
+            } else {
+                None
+            };
+            assert!(db.report_playback(id, observed).await.unwrap());
+            // Repeating the report must keep the same interrupted request.
+            assert!(db.report_playback(id, observed).await.unwrap());
+            let (_, reported) = db.health(id).await.unwrap().unwrap();
+            assert_eq!(
+                (reported.state, reported.recheck),
+                (
+                    if suspect {
+                        HealthState::Suspect
+                    } else {
+                        HealthState::Unchecked
+                    },
+                    Recheck::Playback
+                )
+            );
+
+            response.state = HealthState::Hidden;
+            response.hidden_until = Some(123);
+            let request = HealthCheck {
+                created_at: 3,
+                item_id: id,
+                path: fixture.file.path.clone(),
+                result: HealthResult::Missing,
+                repair: Repair::ReplacementRequested,
+                message: None,
+            };
+            let finish = Finish {
+                from_repair: true,
+                check: Some(&request),
+                replaced: Some((attempt, 3)),
+                ..Finish::default()
+            };
+            let accept =
+                || db.finish_health(id, &response, response.recheck, Recheck::None, finish);
+            assert!(accept().await.unwrap());
+            assert!(!accept().await.unwrap());
+            // A check started before the reply cannot write the old budget back.
+            assert!(
+                !db.set_health(id, &reported, reported.recheck)
+                    .await
+                    .unwrap()
+            );
+            let mut expected = reported;
+            expected.hidden_until = response.hidden_until;
+            expected.repair_attempts += 1;
+            expected.repair_request += 1;
+            assert_eq!(db.health(id).await.unwrap().unwrap().1, expected);
+            let queued = |arr, at, key| db.queued_replacement(id, arr, "episode", at, Some(key));
+            assert_eq!(
+                queued(arr, 3, "QUEUED").await.unwrap(),
+                (!suspect).then_some(attempt)
+            );
+            assert_eq!(queued(arr, 3, "different").await.unwrap(), None);
+            assert_eq!(queued(arr, 2, "queued").await.unwrap(), None);
+            assert_eq!(queued(other_arr, 3, "queued").await.unwrap(), None);
+            assert_eq!(db.waiting_replacement(id, arr).await.unwrap(), None);
+            assert_eq!(
+                db.hiding_replacement(id, arr, 3).await.unwrap(),
+                Some(attempt)
+            );
+            assert_eq!(
+                db.waiting_replacement(id, other_arr).await.unwrap(),
+                None,
+                "acknowledging closes other unfinished attempts"
+            );
+            assert_eq!(
+                db.hiding_replacement(id, other_arr, 1).await.unwrap(),
+                Some(older)
+            );
+            assert_eq!(db.item_checks(id, 10).await.unwrap(), [request]);
+            fixture.close().await;
+        }
+    }
+
+    // A manual repair after a playback report keeps `recheck_requested = Playback`,
+    // yet must refuse the old repair's acknowledgment so it can resume the attempt.
+    for fixture in fixtures().await {
+        let (db, id) = (&fixture.db, fixture.file.id);
+        let patch = patch();
+        assert!(
+            db.publish_patches((), &fixture.source().await, slice::from_ref(&patch))
+                .await
+                .unwrap()
+        );
+        let arr = uuid::Uuid::now_v7();
+        assert!(db.request_repair(id, 1).await.unwrap());
+        let (_, mut response) = db.health(id).await.unwrap().unwrap();
+        let Admission::Allowed { attempt, .. } = db
+            .begin_replacement(id, &fixture.file.path, arr, "episode", &[1], true, 2)
+            .await
+            .unwrap()
+        else {
+            panic!("first replacement must be admitted");
+        };
+        db.recheck_missing_repair(patch.id).await.unwrap();
+        assert!(db.report_playback(id, None).await.unwrap());
+        assert!(db.request_repair(id, 3).await.unwrap());
+        let (_, manual) = db.health(id).await.unwrap().unwrap();
+        assert_eq!(
+            (manual.state, manual.recheck),
+            (HealthState::Repairing, Recheck::Playback)
+        );
+
+        response.state = HealthState::Hidden;
+        let request = HealthCheck {
+            created_at: 4,
+            item_id: id,
+            path: fixture.file.path.clone(),
+            result: HealthResult::Missing,
+            repair: Repair::ReplacementRequested,
+            message: None,
+        };
+        let finish = Finish {
+            from_repair: true,
+            check: Some(&request),
+            replaced: Some((attempt, 4)),
+            ..Finish::default()
+        };
+        let accept = || db.finish_health(id, &response, response.recheck, Recheck::None, finish);
+        assert!(!accept().await.unwrap());
+        assert_eq!(db.health(id).await.unwrap().unwrap().1, manual);
+        // Another reset makes the file checkable with the same playback flag.
+        // The newer manual repair still owns the attempt.
+        assert_eq!(db.evict_patch(patch.id).await.unwrap().len(), 1);
+        assert!(!accept().await.unwrap());
+        assert!(db.report_playback(id, None).await.unwrap());
+        assert!(!accept().await.unwrap());
+        assert_eq!(db.hiding_replacement(id, arr, 1).await.unwrap(), None);
+        assert_eq!(db.item_checks(id, 10).await.unwrap(), []);
+        fixture.close().await;
+    }
+}
+
 /// A patch reset starts a file that needed action over on its own, so the request the
 /// user made for it before no longer waits or shows.
 #[tokio::test]
@@ -1613,9 +1863,18 @@ async fn a_patch_reset_forgets_the_request_for_a_file_that_needed_action() {
         );
         assert_eq!(db.awaiting_user_action().await.unwrap(), 0);
         requested_then_gave_up().await;
+        // A check that already read the patch must not clear the eviction recheck.
+        let (_, mut late) = db.health(id).await.unwrap().unwrap();
+        late.state = HealthState::Healthy;
         assert_eq!(
             db.evict_patch(repair.id).await.unwrap(),
             [(id, fixture.file.path.clone())]
+        );
+        assert!(!db.set_health(id, &late, Recheck::User).await.unwrap());
+        let (_, reset) = db.health(id).await.unwrap().unwrap();
+        assert_eq!(
+            (reset.state, reset.recheck),
+            (HealthState::Unchecked, Recheck::User)
         );
         assert_eq!(db.awaiting_user_action().await.unwrap(), 0);
         fixture.close().await;

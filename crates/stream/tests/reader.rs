@@ -831,6 +831,7 @@ async fn response_waits_use_spare_capacity_without_moving_the_stall() {
             .unwrap();
         let (_, layout) = setup(&corpus, &slow);
         let downloads = Downloads::new(permits);
+        let fast_usage = Arc::new(infinidysk_nntp::Usage::default());
         let mut providers = Vec::new();
         for (index, server) in [&slow, &fast].into_iter().enumerate() {
             let endpoint = Endpoint::new(
@@ -841,9 +842,18 @@ async fn response_waits_use_spare_capacity_without_moving_the_stall() {
                 Duration::from_secs(5),
             )
             .unwrap();
+            let endpoint = if index == 1 {
+                endpoint.with_usage(Arc::clone(&fast_usage))
+            } else {
+                endpoint
+            };
             let pool = Pool::new(endpoint, config, Arc::clone(&downloads)).unwrap();
             if index == 1 {
                 pool.prewarm(config.max_connections).await;
+                // Keep the warm peer out of the initial read window. It becomes
+                // available only after the originals are on the slow provider.
+                fast_usage.set_used(1);
+                fast_usage.set_cap(Some(1));
             }
             providers.push(Provider {
                 pool,
@@ -877,12 +887,13 @@ async fn response_waits_use_spare_capacity_without_moving_the_stall() {
             assert_eq!(
                 fast.body_commands(),
                 0,
-                "the cold first pool took the whole window"
+                "the fast peer must only serve hedges"
             );
             assert_eq!(downloads.available_permits(), permits - PREFETCH);
             0
         };
 
+        fast_usage.set_cap(None);
         let result = tokio::time::timeout(
             Duration::from_millis(1500),
             reader.read_exact(&mut received[consumed..]),
@@ -1584,6 +1595,105 @@ async fn playback_hedge_avoids_stalled_connection_for_cached_and_uncached_reads(
         );
 
         primary_task.abort();
+    }
+}
+
+#[tokio::test]
+async fn playback_hedge_prefers_a_peer_even_when_the_stalled_provider_looks_less_busy() {
+    // One request on each provider occupies 1/8 of A and 1/4 of B.
+    check_playback_hedge([(4, 2), (2, 2)]).await;
+}
+
+#[tokio::test]
+async fn playback_hedge_finds_spare_capacity_beyond_the_first_provider() {
+    // A's only socket is stalled. Its empty pipeline slots make it look less busy
+    // than B, which has a whole socket free.
+    check_playback_hedge([(1, 4), (2, 1)]).await;
+}
+
+async fn check_playback_hedge(pools: [(usize, usize); 2]) {
+    for cached in [false, true] {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let corpus = Corpus::generate(1025, 2, ARTICLE_SIZE);
+            let a = LoopbackServer::start(corpus.articles.clone())
+                .await
+                .unwrap();
+            let b = LoopbackServer::start(corpus.articles.clone())
+                .await
+                .unwrap();
+            let mut providers = Vec::new();
+            for (server, (max_connections, pipeline_depth)) in [&a, &b].into_iter().zip(pools) {
+                let port = server.addr().port();
+                let endpoint = Endpoint::new(
+                    "127.0.0.1",
+                    port,
+                    TlsMode::Plain,
+                    None,
+                    Duration::from_secs(10),
+                )
+                .unwrap();
+                let pool = Pool::with_own_downloads(
+                    endpoint,
+                    PoolConfig {
+                        max_connections,
+                        pipeline_depth,
+                        idle_timeout: Duration::from_secs(30),
+                        min_connections: 0,
+                    },
+                )
+                .unwrap();
+                pool.prewarm(max_connections).await;
+                providers.push(Provider {
+                    pool,
+                    key: port.to_string(),
+                    name: String::new(),
+                    priority: 0,
+                    backbone: Some(port.to_string()),
+                });
+            }
+            let client = Arc::new(Client::new(providers));
+            let (_, layout) = setup(&corpus, &a);
+            let trace = Arc::new(Trace::new(256));
+            let head = &corpus.articles[0].message_id;
+            let later = corpus.articles[1].message_id.clone();
+            let (started, _hold_head) = a.hold_article(head);
+            let (prefetched, _hold_later) = b.hold_article(&later);
+            let (release, gate) = tokio::sync::watch::channel(false);
+            let mut reader = SegmentReader::new(client, layout, 2)
+                .with_prewarm(false)
+                .with_trace(Arc::clone(&trace))
+                .with_access(Arc::new(move |id| {
+                    let wait = id == later;
+                    let mut gate = gate.clone();
+                    Box::pin(async move {
+                        if wait {
+                            gate.wait_for(|open| *open).await.unwrap();
+                        }
+                        Ok(())
+                    })
+                }));
+            if cached {
+                reader = reader.with_cache(Arc::new(Cache::new(true, 1_000_000)));
+            }
+            let mut out = vec![0; ARTICLE_SIZE];
+            let read = reader.read_exact(&mut out);
+            tokio::pin!(read);
+            tokio::select! {
+                result = &mut read => panic!("head finished before the stall: {result:?}"),
+                arrived = started => arrived.unwrap(),
+            }
+            // Keep both requests in flight. A second copy on A would stall too.
+            let (_duplicate, _hold_duplicate) = a.hold_article(head);
+            release.send_replace(true);
+            prefetched.await.unwrap();
+            read.await.unwrap();
+            assert_eq!(out, corpus.data[..ARTICLE_SIZE]);
+            assert_eq!(a.body_counts().get(head), Some(&1));
+            assert_eq!(b.body_counts().get(head), Some(&1));
+            assert_eq!(trace.summary().hedges_won, 1);
+        })
+        .await
+        .expect("the peer should rescue the head while read-ahead is held");
     }
 }
 
@@ -2317,6 +2427,7 @@ enum Act {
 /// (counted from 0, in accept order) with `script(n, article)`.
 fn scripted(
     articles: Vec<infinidysk_testkit::Article>,
+    max_connections: usize,
     script: impl Fn(usize, &infinidysk_testkit::Article) -> Vec<Act> + Send + Sync + 'static,
 ) -> (Arc<Client>, tokio::task::JoinHandle<()>) {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -2364,7 +2475,7 @@ fn scripted(
         )
         .unwrap(),
         PoolConfig {
-            max_connections: 2,
+            max_connections,
             pipeline_depth: 1,
             idle_timeout: Duration::from_secs(60),
             min_connections: 0,
@@ -2396,13 +2507,233 @@ fn one_segment(corpus: &Corpus, expect: Option<Expect>) -> Arc<Layout> {
 }
 
 #[tokio::test]
+async fn recent_status_fragments_and_body_bytes_prevent_read_ahead_hedges() {
+    use tokio::sync::Notify;
+    use tokio::time::{sleep, timeout};
+
+    for in_body in [false, true] {
+        let sizes = [64_000, 768_000, 64_000, 64_000];
+        let mut expected = Vec::new();
+        let mut articles = vec![];
+        let mut segments = vec![];
+        let cache = Arc::new(Cache::new(true, 2_000_000));
+        for (i, size) in sizes.into_iter().enumerate() {
+            let mut corpus = Corpus::generate(1025, 1, size);
+            let mut article = corpus.articles.pop().unwrap();
+            article.message_id = format!("fragment-{i}@loopback");
+            expected.extend_from_slice(&corpus.data);
+            if i == 2 {
+                cache.insert(&article.message_id, &kept(0, corpus.data.into()));
+            }
+            segments.push(Segment {
+                message_id: article.message_id.clone(),
+                size: size as u64,
+                expect: None,
+                trusted: true,
+            });
+            articles.push(article);
+        }
+        let release = Arc::new(Notify::new());
+        let (client, server) = scripted(articles, 3, {
+            let release = Arc::clone(&release);
+            move |_, article| {
+                let mut out = vec![];
+                if article.message_id == "fragment-1@loopback" {
+                    let mut wire =
+                        format!("222 0 <{}> body follows\r\n", article.message_id).into_bytes();
+                    wire.extend_from_slice(&article.wire);
+                    let n = if in_body { 32_000 } else { 3 };
+                    for part in wire[..3 * n].chunks(n) {
+                        if !out.is_empty() {
+                            out.push(Act::Sleep(Duration::from_millis(600)));
+                        }
+                        out.push(Act::Send(part.to_vec()));
+                    }
+                    out.push(Act::Wait(Arc::clone(&release)));
+                    out.push(Act::Send(wire[3 * n..].to_vec()));
+                } else {
+                    if article.message_id == "fragment-3@loopback" {
+                        out.push(Act::Sleep(Duration::from_millis(1400)));
+                    }
+                    out.extend([body_follows(article), Act::Send(article.wire.clone())]);
+                }
+                out
+            }
+        });
+        client.prewarm(3).await;
+        let trace = Arc::new(Trace::new(1024));
+        let mut reader = SegmentReader::new(client, Arc::new(Layout::new(segments)), 4)
+            .with_cache(Arc::clone(&cache))
+            .with_budget(Budget::new(2_000_000))
+            .with_trace(Arc::clone(&trace));
+        let done = |segment: u32| {
+            trace.records().0.iter().any(|r| {
+                matches!(
+                    r.event,
+                    Event::Segment {
+                        segment: s,
+                        step: Step::Done { .. },
+                        ..
+                    } if s == segment
+                )
+            })
+        };
+        let mut data = vec![0; 2];
+        let start = tokio::time::Instant::now();
+        reader.read_exact(&mut data[..1]).await.unwrap();
+        sleep(Duration::from_millis(1650)).await;
+        // Segment 3 must finish on the wire first, so the only thing blocking a hedge is the
+        // recent fragment. Its last fragment left at least 1.2 s after `start`, so before
+        // 2.6 s its silence is still under the 1.5 s floor.
+        timeout(Duration::from_secs(1), async {
+            while !done(3) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(start.elapsed() < Duration::from_millis(2600));
+        reader.read_exact(&mut data[1..]).await.unwrap();
+        assert_eq!(trace.summary().hedges, 0);
+        release.notify_one();
+        timeout(Duration::from_secs(2), async {
+            while !trace.records().0.iter().any(|r| {
+                matches!(
+                    r.event,
+                    Event::Segment {
+                        segment: 1,
+                        step: Step::Done { .. },
+                        ..
+                    }
+                )
+            }) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        reader.read_to_end(&mut data).await.unwrap();
+        assert_eq!(data, expected);
+        assert_eq!(trace.summary().hedges, 0);
+        assert_eq!(cache.stats().memory_hits, 1);
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn an_early_winner_cannot_replace_a_different_prefix_already_read() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::sync::Notify;
+    use tokio::time::{sleep, timeout};
+
+    const SIZE: usize = 128_000;
+    let corpus = Corpus::generate(1025, 3, SIZE);
+    let wrong = Corpus::generate(1026, 3, SIZE);
+    let proof = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let (client, server) = scripted(corpus.articles.clone(), 3, {
+        let proof = Arc::clone(&proof);
+        let release = Arc::clone(&release);
+        let target = corpus.articles[1].message_id.clone();
+        let later = corpus.articles[2].message_id.clone();
+        let wire = &wrong.articles[1].wire;
+        let prefix = wire[..wire.len() / 2].to_vec();
+        let first = AtomicBool::new(true);
+        move |_, article| {
+            let mut actions = vec![];
+            if article.message_id == target {
+                if first.swap(false, Ordering::Relaxed) {
+                    return vec![
+                        body_follows(article),
+                        Act::Send(prefix.clone()),
+                        Act::Wait(Arc::new(Notify::new())),
+                    ];
+                }
+                actions.push(Act::Wait(Arc::clone(&release)));
+            } else if article.message_id == later {
+                actions.push(Act::Wait(Arc::clone(&proof)));
+            }
+            actions.extend([body_follows(article), Act::Send(article.wire.clone())]);
+            actions
+        }
+    });
+    client.prewarm(3).await;
+    let layout = Layout::new(
+        corpus
+            .articles
+            .iter()
+            .map(|a| Segment {
+                message_id: a.message_id.clone(),
+                size: SIZE as u64,
+                expect: None,
+                trusted: true,
+            })
+            .collect(),
+    );
+    let trace = Arc::new(Trace::new(1024));
+    let mut reader = SegmentReader::new(client, Arc::new(layout), 3)
+        .with_budget(Budget::new(4 * SIZE))
+        .with_trace(Arc::clone(&trace));
+    reader.read_exact(&mut [0]).await.unwrap();
+    timeout(Duration::from_secs(2), async {
+        while !trace.records().0.iter().any(|r| {
+            matches!(
+                r.event,
+                Event::Segment {
+                    segment: 1,
+                    step: Step::Receiving { .. },
+                    ..
+                }
+            )
+        }) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    proof.notify_one();
+    // The later fetch must finish on the wire before it can prove the target silent.
+    timeout(Duration::from_secs(2), async {
+        while !trace.records().0.iter().any(|r| {
+            matches!(
+                r.event,
+                Event::Segment {
+                    segment: 2,
+                    step: Step::Done { .. },
+                    ..
+                }
+            )
+        }) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    sleep(Duration::from_millis(1550)).await;
+    reader.read_exact(&mut [0]).await.unwrap();
+    assert_eq!(trace.summary().hedges, 1);
+    reader.seek(SeekFrom::Start(SIZE as u64)).await.unwrap();
+    let mut prefix = [0; 128];
+    reader.read_exact(&mut prefix).await.unwrap();
+    assert_eq!(prefix, wrong.data[SIZE..SIZE + prefix.len()]);
+    release.notify_one();
+    let error = timeout(Duration::from_secs(2), reader.read_to_end(&mut Vec::new()))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    assert_eq!(trace.summary().hedges_won, 1);
+    server.abort();
+}
+
+#[tokio::test]
 async fn a_hedge_never_plays_a_copy_posted_somewhere_else() {
     const SIZE: usize = 64 * 1024;
     let corpus = Corpus::generate(1025, 2, SIZE);
     let wrong = corpus.articles[1].wire.clone();
     // The head's connection answers late with the right copy. The hedge's connection has
     // only a copy posted at the second segment's offset.
-    let (client, server) = scripted(corpus.articles.clone(), move |conn, article| {
+    let (client, server) = scripted(corpus.articles.clone(), 2, move |conn, article| {
         if conn == 0 {
             vec![
                 Act::Sleep(Duration::from_millis(1200)),
@@ -2439,7 +2770,7 @@ async fn a_missing_head_waits_for_the_in_flight_hedge() {
     let release_hedge = Arc::clone(&head_done);
     // The head answers 430 once the hedge is in flight; the hedge finishes only after
     // `trace` confirms the head returned NotFound.
-    let (client, server) = scripted(corpus.articles.clone(), move |conn, article| {
+    let (client, server) = scripted(corpus.articles.clone(), 2, move |conn, article| {
         if conn == 0 {
             vec![
                 Act::Wait(Arc::clone(&trigger_head)),
@@ -2514,7 +2845,7 @@ async fn a_reader_joining_a_stalled_transfer_hedges_it() {
     const SIZE: usize = 64 * 1024;
     let corpus = Corpus::generate(1025, 1, SIZE);
     // The first connection sends part of the body and then stalls well past the test.
-    let (client, server) = scripted(corpus.articles.clone(), |conn, article| {
+    let (client, server) = scripted(corpus.articles.clone(), 2, |conn, article| {
         if conn == 0 {
             vec![
                 body_follows(article),
@@ -3568,4 +3899,121 @@ async fn strict_reads_use_a_verified_prefix_of_a_local_repair() {
     reader.read_to_end(&mut got).await.unwrap();
     assert_eq!(got, b"abc");
     assert_eq!(server.body_commands(), 0);
+}
+
+#[tokio::test]
+async fn stalled_same_priority_provider_demotes_for_playback_while_keeping_retention_fallback() {
+    let corpus = Corpus::generate(1025, 10, ARTICLE_SIZE);
+    let stalled = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+    // Hold segments 0..9 on p0 so pre-reply hedges cancel and drain-cut p0; keep segment 9
+    // fast and exclusive to p0 while same-priority p1 returns 430 for segment 9.
+    let mut holds = Vec::new();
+    for article in &corpus.articles[..9] {
+        let (_arrived, release) = stalled.hold_article(&article.message_id);
+        holds.push(release);
+    }
+    let peer = LoopbackServer::start(corpus.articles[..9].to_vec())
+        .await
+        .unwrap();
+
+    let make_provider = |srv: &LoopbackServer, key: &str| {
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            srv.addr().port(),
+            TlsMode::Plain,
+            None,
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        let config = PoolConfig {
+            max_connections: 2,
+            pipeline_depth: 1,
+            idle_timeout: Duration::from_secs(30),
+            min_connections: 0,
+        };
+        Provider {
+            pool: Pool::new(endpoint, config, Downloads::new(4)).unwrap(),
+            key: key.into(),
+            name: String::new(),
+            priority: 0,
+            backbone: None,
+        }
+    };
+    let client = Arc::new(Client::new([
+        make_provider(&stalled, "p0"),
+        make_provider(&peer, "p1"),
+    ]));
+    let layout = Arc::new(Layout::new(
+        corpus
+            .articles
+            .iter()
+            .map(|a| Segment {
+                message_id: a.message_id.clone(),
+                size: ARTICLE_SIZE as u64,
+                expect: None,
+                trusted: false,
+            })
+            .collect(),
+    ));
+
+    let mut reader = SegmentReader::new(Arc::clone(&client), layout, 1).with_prewarm(false);
+    let mut buf = vec![0_u8; ARTICLE_SIZE];
+    let mut got = Vec::with_capacity(corpus.data.len());
+    let wait_p0_idle = || async {
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while client.stats()[0].busy != 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("p0 finished draining its cancelled pre-reply request");
+    };
+    let mut demoted = false;
+    let mut p0_after_demote = 0;
+    let mut prev_p0_bodies = 0;
+    for seg in 0..corpus.articles.len() {
+        tokio::time::timeout(Duration::from_secs(5), reader.read_exact(&mut buf))
+            .await
+            .unwrap_or_else(|_| panic!("segment {seg} timed out"))
+            .unwrap();
+        got.extend_from_slice(&buf);
+        if !demoted {
+            let bodies = stalled.body_commands();
+            if bodies > prev_p0_bodies {
+                // Wait for each pre-reply drain cutoff (2 s) to settle before the next
+                // segment so three distinct coalesced stalls demote p0 deterministically.
+                wait_p0_idle().await;
+                prev_p0_bodies = stalled.body_commands();
+                if prev_p0_bodies >= 3 {
+                    demoted = true;
+                    p0_after_demote = prev_p0_bodies;
+                } else {
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                }
+            }
+        } else if seg < 9 {
+            assert_eq!(
+                stalled.body_commands(),
+                p0_after_demote,
+                "demoted p0 must not receive new primary playback segment {seg}"
+            );
+        }
+    }
+
+    assert!(demoted, "p0 should have reached 3 pre-reply drain cutoffs");
+    assert_eq!(got, corpus.data);
+    assert_eq!(
+        client.stats()[0].trips,
+        0,
+        "pre-reply drain cutoffs must not trip the shared circuit breaker"
+    );
+    assert!(client.stats()[0].open_for.is_none());
+    assert_eq!(
+        stalled.body_commands(),
+        p0_after_demote + 1,
+        "demoted p0 must serve exactly the retention-gap fallback segment after p1 returns 430"
+    );
+    drop(holds);
 }

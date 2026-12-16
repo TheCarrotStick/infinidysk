@@ -128,7 +128,7 @@ async fn names_written_before_the_folded_columns_are_folded_on_upgrade() {
     db.close().await;
     let pool = sqlx::SqlitePool::connect(&url).await.expect("open");
     sqlx::raw_sql(
-        "DROP TABLE legacy_job_ids; DROP TABLE legacy_paths; DROP TABLE replacement_reports; DROP TABLE replacement_imports; DROP TABLE replacement_results; DROP TABLE replacement_media; DROP TABLE replacement_attempts; DROP TABLE unlinked_files; \
+        "DROP TABLE cache_pins; DROP TABLE legacy_job_ids; DROP TABLE legacy_paths; DROP TABLE replacement_reports; DROP TABLE replacement_imports; DROP TABLE replacement_results; DROP TABLE replacement_media; DROP TABLE replacement_attempts; DROP TABLE unlinked_files; \
          DROP INDEX items_parent_folded; DROP INDEX items_unfolded; \
          DROP INDEX history_unfolded; DROP INDEX health_checks_unfolded; \
          ALTER TABLE items DROP COLUMN name_folded; ALTER TABLE items DROP COLUMN path_folded; \
@@ -137,6 +137,7 @@ async fn names_written_before_the_folded_columns_are_folded_on_upgrade() {
          ALTER TABLE health_checks DROP COLUMN path_folded; \
          ALTER TABLE items DROP COLUMN blocklist_arr; \
          ALTER TABLE items DROP COLUMN blocklist_since; \
+         ALTER TABLE items DROP COLUMN reset_repair_request; \
          ALTER TABLE items DROP COLUMN repair_request; \
          ALTER TABLE items DROP COLUMN last_read_at; \
          DROP INDEX items_user_action; \
@@ -144,6 +145,7 @@ async fn names_written_before_the_folded_columns_are_folded_on_upgrade() {
          ALTER TABLE items DROP COLUMN user_action_at; \
          ALTER TABLE items DROP COLUMN unread_consent; \
          ALTER TABLE queue DROP COLUMN unread_consent; \
+         ALTER TABLE search_reservations DROP COLUMN reservation_id; \
          DELETE FROM _sqlx_migrations WHERE version >= 13;",
     )
     .execute(&pool)

@@ -31,6 +31,8 @@ mod history;
 mod import;
 pub use import::LegacyPathItem;
 mod items;
+mod pins;
+pub use pins::CachePin;
 pub mod legacy_repairs;
 mod library;
 mod maintenance;
@@ -49,11 +51,11 @@ pub use files::{Catalogue, FileQuery, FileRow, FileSort, SubtreeStats};
 pub use handoffs::Handoff;
 pub use health::{
     ActionNeeded, ActionNeededList, Blocklisted, CheckVerdict, Finish, FirstCheck, Guarded,
-    HealthCheck, HealthFilter, HealthResult, HealthState, HealthStatus, Recheck, RejectedRelease,
-    Repair, Structural, UserAction, UserRequest,
+    HealthCheck, HealthFilter, HealthMetadata, HealthResult, HealthState, HealthStatus, Recheck,
+    RejectedRelease, Repair, Structural, UserAction, UserRequest,
 };
 pub use history::{HistoryEntry, HistoryQuery, JobStatus};
-pub use library::Conversion;
+pub use library::{Conversion, ConversionOwner};
 pub use maintenance::{UnlinkedRecord, UnreadMember, UnreadRoot};
 pub use media_probe::{Defect, MediaProbe, ProbeAttempt, ProbeOutcome};
 pub use metrics::latest_metrics_schema;
@@ -338,7 +340,7 @@ pub enum ListingChange {
 /// id in `$ids` (a set) at `$now`, as [`Db::reserve_searches`] describes; evaluates to
 /// whether it did. The caller holds the `searches` lock.
 macro_rules! reserve_in {
-    ($tx:expr, $instance:expr, $kind:expr, $ids:expr, $now:expr) => {{
+    ($tx:expr, $instance:expr, $kind:expr, $ids:expr, $now:expr, $reservation:expr) => {{
         sqlx::query("DELETE FROM search_reservations WHERE at_ms <= $1")
             .bind($now.saturating_sub($crate::SEARCH_WINDOW_MS))
             .execute(&mut *$tx)
@@ -359,13 +361,14 @@ macro_rules! reserve_in {
         if room {
             for &id in $ids {
                 sqlx::query(
-                    "INSERT INTO search_reservations (instance_id, kind, media_id, at_ms) \
-                     VALUES ($1, $2, $3, $4)",
+                    "INSERT INTO search_reservations (instance_id, kind, media_id, at_ms, reservation_id) \
+                     VALUES ($1, $2, $3, $4, $5)",
                 )
                 .bind($instance)
                 .bind($kind)
                 .bind(id)
                 .bind($now)
+                .bind($reservation)
                 .execute(&mut *$tx)
                 .await?;
             }
@@ -604,6 +607,10 @@ pub(crate) use release_nzb;
 /// Deletes item `$id` (a `Uuid`), its subtree, the job folders this leaves empty, and the
 /// blobs nothing references anymore, in `$tx`. Evaluates to how many of `$id` and the
 /// folders above it went. With `climb = false`, folders above `$id` stay, even empty.
+///
+/// `$tx` must be started with [`Db::begin_write`]: this macro reads before deleting, so a
+/// deferred SQLite transaction can fail with `SQLITE_BUSY_SNAPSHOT` (517) when another
+/// writer commits in between.
 macro_rules! delete_subtree {
     ($db:expr, $tx:ident, $id:expr) => {
         delete_subtree!($db, $tx, $id, climb = true)
@@ -615,6 +622,8 @@ macro_rules! delete_subtree {
             .bind(id)
             .fetch_all(&mut *$tx)
             .await?;
+        #[cfg(test)]
+        $crate::pause_after_subtree_read().await;
         let mut parent: Option<Uuid> = if climb {
             sqlx::query_scalar("SELECT parent_id FROM items WHERE id = $1")
                 .bind(id)
@@ -1152,7 +1161,7 @@ impl Db {
         let _serial = self.searches.lock().await;
         let reserved = on!(self, pool => {
             let mut tx = pool.begin().await?;
-            let reserved = reserve_in!(tx, instance, kind, &ids, now);
+            let reserved = reserve_in!(tx, instance, kind, &ids, now, None::<Uuid>);
             tx.commit().await?;
             reserved
         });
@@ -1215,6 +1224,20 @@ pub fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    static AFTER_SUBTREE_READ: Arc<tokio::sync::Barrier>;
+}
+
+#[cfg(test)]
+async fn pause_after_subtree_read() {
+    if let Ok(barrier) = AFTER_SUBTREE_READ.try_with(Arc::clone) {
+        // Let the other writer start, then wait for its write to finish.
+        barrier.wait().await;
+        barrier.wait().await;
+    }
 }
 
 #[cfg(test)]

@@ -771,16 +771,30 @@ impl<'a> Replacement<'a> {
         own_search(&self.s, job, self.owner, since, self.wait).await
     }
 
-    /// Deletes our file and searches its media, the step after [`Self::grabbed`] found
-    /// nothing.
-    pub async fn delete_and_search(&self) -> Result<(), Error> {
-        // HolyArrs has no per-file delete; a gone file is the re-acquisition trigger and
-        // the new import replaces it, so the step is only the hand slot search.
+    /// Deletes the owner's file if it still holds one.
+    pub async fn delete(&self) -> Result<(), Error> {
+        // HolyArrs has no per-file delete; a gone file is the re-acquisition trigger
+        // and the new import replaces it.
+        if matches!(self.owner.target, RepairTarget::HolyArr(_)) {
+            return Ok(());
+        }
+        delete(&self.s, self.owner).await
+    }
+
+    /// Searches after deletion, once the caller has rechecked playback. HolyArrs
+    /// searches the slot natively: rescan, wait for the missing record, hand search.
+    pub async fn search(&self) -> Result<(), Error> {
         if let RepairTarget::HolyArr(slot) = &self.owner.target {
             return crate::holyarr::search(&self.s, slot).await;
         }
-        delete(&self.s, self.owner).await?;
         search(&self.s, self.owner).await
+    }
+
+    /// Deletes our file and searches its media, the step after [`Self::grabbed`] found
+    /// nothing.
+    pub async fn delete_and_search(&self) -> Result<(), Error> {
+        self.delete().await?;
+        self.search().await
     }
 
     /// [`Self::grabbed`], then [`Self::delete_and_search`] when it found nothing.

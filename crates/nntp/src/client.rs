@@ -11,11 +11,15 @@ use tokio_util::sync::CancellationToken;
 use crate::article::{Body, Expect, Placement};
 use crate::breaker::{Breaker, Outcome};
 use crate::connection::validate_message_id;
-use crate::downloads::{Demand, Downloads};
+use crate::downloads::{Demand, Downloads, Lane};
 use crate::missing::Missing;
-use crate::pool::{Command, Failure, Guarded, Load, Pool, Tag, join_all};
+use crate::pool::{Command, Failure, FetchGuard, Guarded, Load, Pool, Tag, join_all};
+use crate::stall::StallGuard;
 use crate::stats::{self, ProviderStats, Rescue, Stats, Workload};
 use crate::{ArticleFuture, Error, Progress};
+
+mod checks;
+pub use checks::ImportChecks;
 
 /// Sees every body a request returns, with the message-id, who asked, and whether the
 /// caller had already left (the reply was drained to keep the connection in sync).
@@ -44,6 +48,23 @@ pub struct Provider {
     pub backbone: Option<String>,
 }
 
+/// The active attempt a playback hedge is racing. Its provider is a preference
+/// hint, while its connection must always be avoided.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HedgeHint {
+    pub provider: Option<u16>,
+    pub connection: Option<u32>,
+}
+
+impl From<Option<u32>> for HedgeHint {
+    fn from(connection: Option<u32>) -> Self {
+        Self {
+            provider: None,
+            connection,
+        }
+    }
+}
+
 /// Fetches bodies across providers by priority level, least busy first within a level,
 /// failing over on misses, corrupt articles and provider failures.
 // ponytail: providers are walked one at a time; add parallel STAT probing after the
@@ -52,6 +73,7 @@ pub struct Client {
     /// Requests work on a snapshot, so a swap never cuts off transfers in flight; the old
     /// pools close once their last request finishes.
     providers: RwLock<Arc<[Entry]>>,
+    checks: checks::Checks,
     /// Every provider ever configured; the index is its id.
     known: Mutex<Vec<Known>>,
     missing: Missing,
@@ -119,27 +141,126 @@ pub struct ProviderBudget {
 struct Entry {
     provider: Provider,
     breaker: Arc<Breaker>,
+    stall: Arc<StallGuard>,
     id: u16,
     stats: Arc<Stats>,
 }
 
+impl HedgeHint {
+    /// Resolve the observed provider against each route snapshot, including after retirement.
+    fn resolve(self, providers: &[Entry]) -> Option<&Entry> {
+        let id = self.provider?;
+        providers.iter().find(|entry| entry.id == id)
+    }
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum HedgeRank {
+    Ready {
+        demoted: bool,
+        probing: bool,
+        same_provider: bool,
+        same_backbone: bool,
+    },
+    Ordinary,
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum CircuitRank {
+    Closed,
+    Open,
+}
+
+/// Lower first. Priority always wins, including when only a fallback has spare capacity.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Preference {
+    priority: u32,
+    circuit: CircuitRank,
+    hedge: HedgeRank,
+    demoted: bool,
+    probe_not_due: bool,
+    saturated: bool,
+    primary_load: usize,
+    fallback_load: usize,
+}
+
 impl Entry {
+    fn group(&self) -> &str {
+        self.provider
+            .backbone
+            .as_deref()
+            .unwrap_or(&self.provider.key)
+    }
+
     /// Whether this provider can serve new work right now.
     fn eligible(&self) -> bool {
         !self.breaker.is_open() && !self.provider.pool.exhausted() && !self.provider.pool.blocked()
     }
 
-    /// Request order: lower first.
-    fn preference(&self) -> (u32, bool, bool, usize) {
-        // A due probe goes first on its level, or a peer serving every request
-        // keeps it from ever being sent. So does the probe after a refused login.
-        let due = self.breaker.probe_due() || self.provider.pool.probe_due();
-        (
-            self.provider.priority,
-            self.breaker.is_open() && !due,
-            !due,
-            self.provider.pool.busy_permille(),
-        )
+    fn preference(
+        &self,
+        workload: Workload,
+        lane: Lane,
+        size: Option<u32>,
+        head: Option<&Self>,
+        avoid: Option<u32>,
+        is_hedge: bool,
+    ) -> Preference {
+        let pool = &self.provider.pool;
+        let stream = workload == Workload::Stream;
+        let breaker_due = self.breaker.probe_due() || pool.probe_due();
+        let open = self.breaker.is_open() && !breaker_due;
+        let stall_due = stream && !is_hedge && !self.breaker.is_open() && self.stall.probe_due();
+        let due = breaker_due || stall_due;
+        let demoted = stream && !due && self.stall.is_demoted();
+        let circuit = if open {
+            CircuitRank::Open
+        } else {
+            CircuitRank::Closed
+        };
+        let priority = self.provider.priority;
+        // Background load on other sockets does not slow a stream read that has a
+        // free permit and socket; fall back to total load only when saturated.
+        let (saturated, primary_load, fallback_load) = match workload {
+            Workload::Stream => {
+                let saturated = !pool.stream_ready(lane, size, avoid);
+                let fallback = if saturated { pool.busy_permille() } else { 0 };
+                (saturated, pool.stream_busy_permille(), fallback)
+            }
+            Workload::Queue | Workload::Health => (false, pool.busy_permille(), 0),
+        };
+        let hedge = if is_hedge && !saturated {
+            match head.filter(|h| h.provider.priority == priority) {
+                Some(h) => HedgeRank::Ready {
+                    demoted,
+                    probing: due,
+                    same_provider: self.id == h.id,
+                    // A custom provider without a backbone forms its own group.
+                    same_backbone: self.provider.backbone.is_some()
+                        && self.provider.backbone == h.provider.backbone,
+                },
+                None => HedgeRank::Ready {
+                    demoted,
+                    probing: due,
+                    same_provider: false,
+                    same_backbone: false,
+                },
+            }
+        } else {
+            HedgeRank::Ordinary
+        };
+        Preference {
+            priority,
+            circuit,
+            hedge,
+            demoted,
+            // Ordinary requests put a due breaker, login or stall probe first so a serving
+            // peer cannot starve recovery. A ready hedge prefers a serving peer.
+            probe_not_due: !due,
+            saturated,
+            primary_load,
+            fallback_load,
+        }
     }
 }
 
@@ -148,6 +269,7 @@ impl Client {
     pub fn new(providers: impl IntoIterator<Item = Provider>) -> Self {
         let client = Self {
             providers: RwLock::new(Arc::new([])),
+            checks: checks::Checks::default(),
             known: Mutex::default(),
             missing: Missing::default(),
             sink: Arc::default(),
@@ -200,6 +322,7 @@ impl Client {
                         id: u16::try_from(index).unwrap_or(u16::MAX),
                         provider,
                         breaker: Arc::new(Breaker::new()),
+                        stall: Arc::new(StallGuard::new()),
                     }
                 })
                 .collect::<Arc<[Entry]>>()
@@ -227,6 +350,7 @@ impl Client {
             retire_budget(entry.provider.pool.admission());
         }
         drop(retired);
+        self.refresh_checks();
         previous
     }
 
@@ -398,6 +522,14 @@ impl Client {
         if providers.is_empty() {
             return None;
         }
+        Some(Self::sum_permits(
+            &Self::active_level(providers),
+            shared,
+            pool,
+        ))
+    }
+
+    fn active_level(providers: &[Entry]) -> Vec<&Entry> {
         // Snapshot eligibility once so a mid-call state change cannot pick a level
         // and then drop every provider on it.
         let mut active: Vec<&Entry> = Vec::with_capacity(providers.len());
@@ -414,9 +546,14 @@ impl Client {
                 active.push(entry);
             }
         }
-        if active.is_empty() {
-            return Some(0);
-        }
+        active
+    }
+
+    fn sum_permits(
+        active: &[&Entry],
+        shared: impl Fn(&Downloads) -> usize,
+        pool: impl Fn(&Pool) -> usize,
+    ) -> usize {
         let mut total = 0;
         let mut shared_groups: Vec<(*const Downloads, usize, usize)> = Vec::new();
         for entry in active {
@@ -438,7 +575,7 @@ impl Client {
         for (_, cap, group_sum) in shared_groups {
             total += group_sum.min(cap);
         }
-        Some(total)
+        total
     }
 
     /// Download permits not in use on the active priority level; `None` without providers.
@@ -533,16 +670,39 @@ impl Client {
     /// a reservation, and no promise that the provider has the article.
     #[must_use]
     pub fn can_hedge(&self, size: u32) -> bool {
+        self.hedge_capacity(None, size, HedgeHint::default())
+    }
+
+    /// Whether a hedge for this article has spare capacity on the first level the
+    /// cascade would try. A busy level never makes a lower priority eligible.
+    #[must_use]
+    pub fn can_hedge_for(&self, message_id: &str, size: u32, hint: HedgeHint) -> bool {
+        !message_id.is_empty() && self.hedge_capacity(Some(message_id), size, hint)
+    }
+
+    fn hedge_capacity(&self, message_id: Option<&str>, size: u32, hint: HedgeHint) -> bool {
         let providers = self.snapshot();
+        let head = hint.resolve(&providers);
         providers
             .iter()
             .filter(|entry| {
                 !entry.provider.pool.exhausted()
                     && !entry.provider.pool.blocked()
-                    && (!entry.breaker.is_open() || entry.breaker.probe_due())
+                    && entry.breaker.may_attempt(false)
+                    && message_id.is_none_or(|id| !self.missing.peek(entry.group(), id))
             })
-            .min_by_key(|entry| entry.preference())
-            .is_some_and(|entry| entry.provider.pool.can_hedge(size))
+            .map(|entry| {
+                entry.preference(
+                    Workload::Stream,
+                    Lane::Blocking,
+                    Some(size),
+                    head,
+                    hint.connection,
+                    true,
+                )
+            })
+            .min()
+            .is_some_and(|preference| !preference.saturated)
     }
 
     /// Connection limit of the first priority level.
@@ -625,6 +785,7 @@ impl Client {
         let result = entry.provider.pool.retry().await;
         if result.is_ok() {
             entry.breaker.reset();
+            entry.stall.reset();
         }
         Some(result)
     }
@@ -777,25 +938,95 @@ impl Client {
     }
 
     /// Like [`provider_hedge`](Self::provider_hedge), streaming decoded bytes to
-    /// `progress` when supplied and avoiding `avoid_connection` (the stalled socket being
-    /// raced).
+    /// `progress` when supplied. Pass the stalled socket or a full [`HedgeHint`]
+    /// to prefer a ready peer on the same priority level.
     pub async fn provider_hedge_with(
         &self,
         message_id: &str,
         probe: Option<&Probe>,
         progress: Option<&Progress>,
         expect: Option<Expect>,
-        avoid_connection: Option<u32>,
+        avoid: impl Into<HedgeHint>,
     ) -> Result<Body, Error> {
         let tag = Tag {
             probe: probe.cloned(),
             progress: progress.cloned(),
             expect,
-            fresh: true,
-            avoid_connection,
+            hedge: Some(avoid.into()),
             ..Tag::UNTRACKED
         };
         self.provider_body_tagged(message_id, tag).await
+    }
+
+    /// Duplicates a silent BODY on an idle socket of its current provider.
+    /// Admission and dispatch are synchronous. A skip has no side effects on
+    /// the provider's health or missing-article cache.
+    pub fn try_read_ahead_hedge(
+        &self,
+        message_id: &str,
+        probe: Probe,
+        expect: Option<Expect>,
+        provider: u16,
+        connection: u32,
+        silence: Duration,
+    ) -> Option<impl Future<Output = Result<Body, Error>> + Send + use<>> {
+        validate_message_id(message_id).ok()?;
+        let _gate = self.gate.try_read().ok()?;
+        let providers = self.providers.try_read().ok()?;
+        let entry = providers.iter().find(|e| e.id == provider)?;
+        let pool = &entry.provider.pool;
+        if self.missing.contains(entry.group(), message_id) {
+            return None;
+        }
+        let shared_headroom = providers
+            .iter()
+            .map(|e| &e.provider.pool)
+            .filter(|p| Arc::ptr_eq(p.downloads(), pool.downloads()))
+            .map(Pool::pipeline_depth)
+            .max()?;
+        let attempt = entry.breaker.speculative()?;
+        let stall = entry.stall.speculative();
+        let stats = Arc::clone(&entry.stats);
+        let sink = Arc::clone(&self.sink);
+        let tag = Tag {
+            provider,
+            probe: Some(probe),
+            attempt: Some(attempt.clone()),
+            stall,
+            stats: Some(Arc::clone(&stats)),
+            expect,
+            hedge: Some(HedgeHint {
+                provider: Some(provider),
+                connection: Some(connection),
+            }),
+            // A drained duplicate never passes the reader's exact-size check.
+            sink: None,
+            remember: false,
+            ..Tag::UNTRACKED
+        };
+        let admitted = Load::acquire(&self.admitted);
+        let rx = pool.try_early_body(message_id, tag, silence, shared_headroom)?;
+        drop(providers);
+        let id = message_id.to_owned();
+        Some(async move {
+            let _admitted = admitted;
+            let result = rx.await.map_err(|_| Error::Closed)?;
+            let outcome = match &result {
+                Ok(Some(_)) => Outcome::Success,
+                Ok(None) | Err(Error::NotFound) => Outcome::Miss,
+                Err(error) if error.is_bad_copy() => Outcome::Miss,
+                Err(Error::Status { code: 502, .. }) => Outcome::Fatal,
+                Err(_) => Outcome::Failure,
+            };
+            if attempt.finish(outcome) {
+                stats.tripped();
+            }
+            let body = result?.ok_or(Error::Protocol)?;
+            if let Some(sink) = sink.get() {
+                sink(&id, Workload::Stream, &body, false);
+            }
+            Ok(body)
+        })
     }
 
     async fn body_tagged(&self, message_id: &str, tag: Tag) -> Result<Body, Error> {
@@ -952,192 +1183,80 @@ impl Client {
             return (Err(Error::Unavailable), false);
         }
         let mut retired = false;
+        let is_hedge = base.hedge.is_some();
+        let track_stall = workload == Workload::Stream && command == Command::Body;
+        let hint = base.hedge.unwrap_or_default();
+        let head = hint.resolve(providers);
+        let lane = if is_hedge || base.demand.as_ref().is_none_or(Demand::is_blocking) {
+            Lane::Blocking
+        } else {
+            Lane::ReadAhead
+        };
+        let size = base.probe.as_ref().map(|probe| probe.size);
         let mut order: Vec<_> = providers.iter().collect();
-        order.sort_by_cached_key(|entry| entry.preference());
+        order.sort_by_cached_key(|entry| {
+            entry.preference(workload, lane, size, head, hint.connection, is_hedge)
+        });
 
-        let mut last_error = None;
-        let mut skipped = false;
-        let mut quota_skipped = false;
-        // Some attempt ended in a provider failure rather than an answer.
-        let mut failed = false;
-        // The first provider that missed or failed, for rescue counts.
-        let mut first_miss: Option<(u16, trace::Outcome)> = None;
-        // Backbones whose stored copy is missing or corrupt.
-        let mut missed: Vec<&str> = Vec::new();
-        // Copies posted somewhere other than the caller expects, merged across providers.
-        let mut placed: Option<(Box<Placement>, &Arc<Stats>)> = None;
+        let mut state = CascadeState::default();
         // When every circuit is open, try them anyway: the fault is likely ours.
         for force in [false, true] {
             let mut attempted = false;
-            for entry in &order {
-                let backbone = entry.provider.backbone.as_deref();
-                if backbone.is_some_and(|b| missed.contains(&b)) {
-                    continue;
-                }
-                let group = backbone.unwrap_or(&entry.provider.key);
-                if self.missing.contains(group, message_id) {
-                    missed.extend(backbone);
-                    first_miss.get_or_insert((entry.id, trace::Outcome::NotFound));
-                    continue;
-                }
-                // Never forced: a used-up quota is the user's limit, not a fault, so
-                // skipping it does not keep a miss or a corrupt copy inconclusive.
-                if entry.provider.pool.exhausted() {
-                    quota_skipped = true;
-                    continue;
-                }
-                // Never forced either: its pause, not the circuit breaker, paces logins.
-                if entry.provider.pool.blocked() {
-                    skipped = true;
-                    continue;
-                }
-                if !entry.breaker.may_attempt(force) {
-                    skipped = true;
-                    continue;
-                }
-                let tag = Tag {
-                    provider: entry.id,
-                    stats: Some(Arc::clone(&entry.stats)),
-                    sink: Some(Arc::clone(&self.sink)),
-                    ..base.clone()
-                };
-                let (result, attempt) = match entry
-                    .provider
-                    .pool
-                    .fetch_guarded(command, message_id, &tag, &entry.breaker, force)
-                    .await
-                {
-                    Guarded::Skipped => {
-                        skipped = true;
-                        continue;
-                    }
-                    Guarded::Exhausted => {
-                        quota_skipped = true;
-                        continue;
-                    }
-                    Guarded::Unattempted(failure) => {
-                        attempted = true;
-                        match failure {
-                            Failure::Request(Error::Closed) if entry.provider.pool.is_closing() => {
-                                retired = true;
-                            }
-                            _ => skipped = true,
+            let req = CascadeReq {
+                command,
+                message_id,
+                base,
+                size,
+                avoid: hint.connection,
+                force,
+                track_stall,
+                is_hedge,
+            };
+            let mut start = 0;
+            while start < order.len() {
+                let priority = order[start].provider.priority;
+                let end = order[start..]
+                    .iter()
+                    .position(|e| e.provider.priority != priority)
+                    .map_or(order.len(), |offset| start + offset);
+                let level = &order[start..end];
+                start = end;
+                let mut deferred = Vec::new();
+                for (idx, &entry) in level.iter().enumerate() {
+                    match self
+                        .try_entry(entry, &level[idx + 1..], &req, &mut state)
+                        .await
+                    {
+                        EntryStep::Done(body) => return (Ok(body), retired),
+                        EntryStep::Deferred => deferred.push(entry),
+                        EntryStep::Continue => {}
+                        EntryStep::Attempted => attempted = true,
+                        EntryStep::Retired => {
+                            attempted = true;
+                            retired = true;
                         }
-                        continue;
-                    }
-                    Guarded::Finished { result, attempt } => {
-                        attempted = true;
-                        (result, attempt)
-                    }
-                };
-                if let Err(Failure::Request(
-                    error @ (Error::Status { .. } | Error::Protocol | Error::WrongArticle),
-                )) = &result
-                {
-                    let code = match error {
-                        Error::Status { code, .. } => Some(*code),
-                        _ => None,
-                    };
-                    if let Some(suppressed) = entry.stats.unexpected(code, Instant::now()) {
-                        tracing::warn!(
-                            provider = entry.provider.name.as_str(),
-                            reason = %error,
-                            suppressed,
-                            "provider sent an unexpected reply; trying the next provider"
-                        );
                     }
                 }
-                let (outcome, mut error) = match result {
-                    // No slot in time, or a failed SOCKS5 proxy, says nothing about the
-                    // provider: the attempt drops unrecorded. A pause paces its own logins.
-                    Err(
-                        Failure::Request(Error::Unavailable)
-                        | Failure::Route(_)
-                        | Failure::Paused(_),
-                    ) => {
-                        skipped = true;
-                        continue;
-                    }
-                    // Retired by a route change: the request moves to the new pools.
-                    Err(Failure::Request(Error::Closed)) if entry.provider.pool.is_closing() => {
-                        retired = true;
-                        continue;
-                    }
-                    Ok(body) => {
-                        // Only a delivered body proves the provider fully healthy.
-                        attempt.finish(if body.is_some() {
-                            Outcome::Success
-                        } else {
-                            Outcome::Miss
-                        });
-                        if let Some((placement, _)) = &placed {
-                            tracing::debug!(
-                                provider = entry.provider.name.as_str(),
-                                offset = placement.offset,
-                                len = placement.len,
-                                providers = placement.providers,
-                                "served a copy that fits after another provider's did not"
-                            );
+                for entry in deferred {
+                    match self.try_entry(entry, &[], &req, &mut state).await {
+                        EntryStep::Done(body) => return (Ok(body), retired),
+                        EntryStep::Deferred | EntryStep::Continue => {}
+                        EntryStep::Attempted => attempted = true,
+                        EntryStep::Retired => {
+                            attempted = true;
+                            retired = true;
                         }
-                        if let Some((from, reason)) = first_miss {
-                            *self
-                                .rescues
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner)
-                                .entry((from, entry.id, reason))
-                                .or_default() += 1;
-                        }
-                        return (Ok(body), retired);
-                    }
-                    Err(Failure::Request(Error::NotFound)) => (Outcome::Miss, None),
-                    Err(Failure::Request(error)) if error.is_bad_copy() => {
-                        (Outcome::Miss, Some(error))
-                    }
-                    Err(
-                        Failure::Connect(error)
-                        | Failure::Request(error @ Error::Status { code: 502, .. }),
-                    ) => (Outcome::Fatal, Some(error)),
-                    Err(Failure::Request(error)) => (Outcome::Failure, Some(error)),
-                };
-                failed |= matches!(outcome, Outcome::Failure | Outcome::Fatal);
-                if matches!(outcome, Outcome::Miss) {
-                    missed.extend(backbone);
-                    if error.is_none() && base.remember {
-                        self.missing.insert(group, message_id);
                     }
                 }
-                first_miss.get_or_insert_with(|| {
-                    let reason = error
-                        .as_ref()
-                        .map_or(trace::Outcome::NotFound, stats::outcome);
-                    (entry.id, reason)
-                });
-                if attempt.finish(outcome) {
-                    entry.stats.tripped();
-                }
-                if let Some(Error::Placement(placement)) = &mut error {
-                    placement.provider = entry.id;
-                    placed = Some(match placed.take() {
-                        None => (placement.clone(), &entry.stats),
-                        // The first copy stays the sample, with the provider that sent it
-                        // and that provider's statistics.
-                        Some((mut merged, stats)) => {
-                            merged.agree &= same_place(&merged, placement);
-                            merged.providers = merged.providers.saturating_add(1);
-                            (merged, stats)
-                        }
-                    });
-                }
-                last_error = error.map(|e| (e, &entry.stats)).or(last_error);
             }
-            if attempted || !skipped || force {
+            if attempted || !state.skipped || force {
                 break;
             }
-            skipped = false;
+            state.skipped = false;
         }
         // A misplaced copy outranks another provider's corrupt one: it is the evidence
         // that the layout and the provider disagree.
-        let last_error = match (last_error, placed) {
+        let last_error = match (state.last_error, state.placed) {
             (Some((error, _)), Some((placement, stats))) if error.is_bad_copy() => {
                 Some((Error::Placement(placement), stats))
             }
@@ -1147,7 +1266,7 @@ impl Client {
         // counted; give the client its own counter if quota cut-offs need showing.
         let error = match last_error {
             // A transiently skipped or failed provider may hold an intact copy.
-            Some((error, stats)) if error.is_bad_copy() && (skipped || failed) => {
+            Some((error, stats)) if error.is_bad_copy() && (state.skipped || state.failed) => {
                 stats.failed(workload);
                 Error::Unavailable
             }
@@ -1156,12 +1275,256 @@ impl Client {
                 error
             }
             None if retired => Error::Closed,
-            None if skipped => Error::Unavailable,
-            None if quota_skipped && first_miss.is_none() => Error::QuotaExhausted,
+            None if state.skipped => Error::Unavailable,
+            None if state.quota_skipped && state.first_miss.is_none() => Error::QuotaExhausted,
             None => Error::NotFound,
         };
         (Err(error), retired)
     }
+
+    fn has_same_priority_peer(
+        &self,
+        peers: &[&Entry],
+        message_id: &str,
+        missed: &[&str],
+        ready: Option<(Option<u32>, Option<u32>)>,
+    ) -> bool {
+        peers.iter().any(|other| {
+            other
+                .provider
+                .backbone
+                .as_deref()
+                .is_none_or(|b| !missed.contains(&b))
+                && !self.missing.peek(other.group(), message_id)
+                && !other.provider.pool.exhausted()
+                && !other.provider.pool.blocked()
+                && other.breaker.may_attempt(false)
+                && other.stall.may_attempt(false)
+                && ready.is_none_or(|(size, avoid)| {
+                    other
+                        .provider
+                        .pool
+                        .stream_ready(Lane::Blocking, size, avoid)
+                })
+        })
+    }
+
+    async fn try_entry<'a>(
+        &self,
+        entry: &'a Entry,
+        peers: &[&Entry],
+        req: &CascadeReq<'_>,
+        state: &mut CascadeState<'a>,
+    ) -> EntryStep {
+        let backbone = entry.provider.backbone.as_deref();
+        if backbone.is_some_and(|b| state.missed.contains(&b)) {
+            return EntryStep::Continue;
+        }
+        let group = entry.group();
+        if self.missing.contains(group, req.message_id) {
+            state.missed.extend(backbone);
+            state
+                .first_miss
+                .get_or_insert((entry.id, trace::Outcome::NotFound));
+            return EntryStep::Continue;
+        }
+        // Never forced: a used-up quota is the user's limit, not a fault, so
+        // skipping it does not keep a miss or a corrupt copy inconclusive.
+        if entry.provider.pool.exhausted() {
+            state.quota_skipped = true;
+            return EntryStep::Continue;
+        }
+        // Never forced either: its pause, not the circuit breaker, paces logins.
+        if entry.provider.pool.blocked() {
+            state.skipped = true;
+            return EntryStep::Continue;
+        }
+        if !entry.breaker.may_attempt(req.force) {
+            state.skipped = true;
+            return EntryStep::Continue;
+        }
+        let tag = Tag {
+            provider: entry.id,
+            stats: Some(Arc::clone(&entry.stats)),
+            sink: Some(Arc::clone(&self.sink)),
+            ..req.base.clone()
+        };
+        let has_peer = req.track_stall
+            && !req.force
+            && !entry.breaker.probe_due()
+            && self.has_same_priority_peer(peers, req.message_id, &state.missed, None);
+        let peer_ready = || {
+            self.has_same_priority_peer(
+                peers,
+                req.message_id,
+                &state.missed,
+                Some((req.size, req.avoid)),
+            )
+        };
+        let defer = has_peer && (!req.is_hedge || peer_ready());
+        let guard = FetchGuard {
+            breaker: &entry.breaker,
+            force: req.force,
+            stall: req.track_stall.then_some((&entry.stall, defer)),
+            peer_ready: has_peer.then_some(&peer_ready as &(dyn Fn() -> bool + Sync)),
+        };
+        let guarded = entry
+            .provider
+            .pool
+            .fetch_guarded(req.command, req.message_id, &tag, guard)
+            .await;
+        let (result, attempt) = match guarded {
+            Guarded::Skipped => {
+                state.skipped = true;
+                return EntryStep::Continue;
+            }
+            Guarded::Deferred => return EntryStep::Deferred,
+            Guarded::Exhausted => {
+                state.quota_skipped = true;
+                return EntryStep::Continue;
+            }
+            Guarded::Unattempted(failure) => {
+                return match failure {
+                    Failure::Request(Error::Closed) if entry.provider.pool.is_closing() => {
+                        EntryStep::Retired
+                    }
+                    _ => {
+                        state.skipped = true;
+                        EntryStep::Attempted
+                    }
+                };
+            }
+            Guarded::Finished { result, attempt } => (result, attempt),
+        };
+        if let Err(Failure::Request(
+            error @ (Error::Status { .. } | Error::Protocol | Error::WrongArticle),
+        )) = &result
+        {
+            let code = match error {
+                Error::Status { code, .. } => Some(*code),
+                _ => None,
+            };
+            if let Some(suppressed) = entry.stats.unexpected(code, Instant::now()) {
+                tracing::warn!(
+                    provider = entry.provider.name.as_str(),
+                    reason = %error,
+                    suppressed,
+                    "provider sent an unexpected reply; trying the next provider"
+                );
+            }
+        }
+        let (outcome, mut error) = match result {
+            // No slot in time, or a failed SOCKS5 proxy, says nothing about the
+            // provider: the attempt drops unrecorded. A pause paces its own logins.
+            Err(Failure::Request(Error::Unavailable) | Failure::Route(_) | Failure::Paused(_)) => {
+                state.skipped = true;
+                return EntryStep::Attempted;
+            }
+            // Retired by a route change: the request moves to the new pools.
+            Err(Failure::Request(Error::Closed)) if entry.provider.pool.is_closing() => {
+                return EntryStep::Retired;
+            }
+            Ok(body) => {
+                // Only a delivered body proves the provider fully healthy.
+                attempt.finish(if body.is_some() {
+                    Outcome::Success
+                } else {
+                    Outcome::Miss
+                });
+                if let Some((placement, _)) = &state.placed {
+                    tracing::debug!(
+                        provider = entry.provider.name.as_str(),
+                        offset = placement.offset,
+                        len = placement.len,
+                        providers = placement.providers,
+                        "served a copy that fits after another provider's did not"
+                    );
+                }
+                if let Some((from, reason)) = state.first_miss {
+                    *self
+                        .rescues
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .entry((from, entry.id, reason))
+                        .or_default() += 1;
+                }
+                return EntryStep::Done(body);
+            }
+            Err(Failure::Request(Error::NotFound)) => (Outcome::Miss, None),
+            Err(Failure::Request(error)) if error.is_bad_copy() => (Outcome::Miss, Some(error)),
+            Err(
+                Failure::Connect(error) | Failure::Request(error @ Error::Status { code: 502, .. }),
+            ) => (Outcome::Fatal, Some(error)),
+            Err(Failure::Request(error)) => (Outcome::Failure, Some(error)),
+        };
+        state.failed |= matches!(outcome, Outcome::Failure | Outcome::Fatal);
+        if matches!(outcome, Outcome::Miss) {
+            state.missed.extend(backbone);
+            if error.is_none() && req.base.remember {
+                self.missing.insert(group, req.message_id);
+            }
+        }
+        state.first_miss.get_or_insert_with(|| {
+            let reason = error
+                .as_ref()
+                .map_or(trace::Outcome::NotFound, stats::outcome);
+            (entry.id, reason)
+        });
+        if attempt.finish(outcome) {
+            entry.stats.tripped();
+        }
+        if let Some(Error::Placement(placement)) = &mut error {
+            placement.provider = entry.id;
+            state.placed = Some(match state.placed.take() {
+                None => (placement.clone(), &entry.stats),
+                // The first copy stays the sample, with the provider that sent it
+                // and that provider's statistics.
+                Some((mut merged, stats)) => {
+                    merged.agree &= same_place(&merged, placement);
+                    merged.providers = merged.providers.saturating_add(1);
+                    (merged, stats)
+                }
+            });
+        }
+        state.last_error = error
+            .map(|e| (e, &entry.stats))
+            .or_else(|| state.last_error.take());
+        EntryStep::Attempted
+    }
+}
+
+struct CascadeReq<'a> {
+    command: Command,
+    message_id: &'a str,
+    base: &'a Tag,
+    size: Option<u32>,
+    avoid: Option<u32>,
+    force: bool,
+    track_stall: bool,
+    is_hedge: bool,
+}
+
+#[derive(Default)]
+struct CascadeState<'a> {
+    last_error: Option<(Error, &'a Arc<Stats>)>,
+    skipped: bool,
+    quota_skipped: bool,
+    /// Some attempt ended in a provider failure rather than an answer.
+    failed: bool,
+    /// The first provider that missed or failed, for rescue counts.
+    first_miss: Option<(u16, trace::Outcome)>,
+    /// Backbones whose stored copy is missing or corrupt.
+    missed: Vec<&'a str>,
+    /// Copies posted somewhere other than the caller expects, merged across providers.
+    placed: Option<(Box<Placement>, &'a Arc<Stats>)>,
+}
+
+enum EntryStep {
+    Done(Option<Body>),
+    Deferred,
+    Continue,
+    Attempted,
+    Retired,
 }
 
 /// Two misplaced copies are posted at the same place with the same length.
@@ -1200,6 +1563,151 @@ mod tests {
             priority: 0,
             backbone: None,
         }
+    }
+
+    #[allow(clippy::unwrap_used)] // A test hedge must finish with a valid body.
+    async fn hedge_from(client: &Client, id: &str, observed: Option<u16>) -> Body {
+        let hint = HedgeHint {
+            provider: observed,
+            connection: None,
+        };
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            client.provider_hedge_with(id, None, None, None, hint),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn hedge_prefers_other_backbones_then_other_providers_on_the_same_level() {
+        let corpus = Corpus::generate(1025, 1, 1024);
+        let id = &corpus.articles[0].message_id;
+        let mut servers = Vec::new();
+        for _ in 0..3 {
+            servers.push(
+                LoopbackServer::start(corpus.articles.clone())
+                    .await
+                    .unwrap(),
+            );
+        }
+        let downloads = Downloads::new(8);
+        let client = Client::new([]);
+        // Use stable ids across route changes. The observed provider can change
+        // before it gets a socket, and a retired provider can disappear entirely.
+        let configure = |backbones: [Option<&str>; 3], last_priority| {
+            let mut providers = Vec::new();
+            for (server, backbone) in servers.iter().zip(backbones) {
+                let mut entry = provider(server, &downloads);
+                entry.backbone = backbone.map(str::to_owned);
+                providers.push(entry);
+            }
+            providers[2].priority = last_priority;
+            client.retire(providers);
+        };
+        let check = async |observed, expected: usize| {
+            let before = servers[expected].body_commands();
+            let body = hedge_from(&client, id, observed).await;
+            assert_eq!(body.data, corpus.data);
+            assert_eq!(servers[expected].body_commands(), before + 1);
+        };
+        let shared = Some("shared");
+        configure([shared, shared, Some("other")], 0);
+        check(Some(0), 2).await;
+        check(Some(2), 0).await;
+        configure([shared, shared, shared], 0);
+        check(Some(0), 1).await;
+        configure([shared, shared, Some("other")], 1);
+        check(Some(0), 1).await;
+        configure([None, None, Some("other")], 0);
+        check(Some(0), 1).await;
+        check(None, 0).await;
+        client.retire([
+            provider(&servers[1], &downloads),
+            provider(&servers[0], &downloads),
+        ]);
+        check(Some(2), 1).await;
+        check(Some(1), 0).await;
+    }
+
+    #[tokio::test]
+    async fn hedge_capacity_stays_on_the_first_level_that_can_serve_the_article() {
+        let primary = LoopbackServer::start([]).await.unwrap();
+        let peer = LoopbackServer::start([]).await.unwrap();
+        let backup = LoopbackServer::start([]).await.unwrap();
+        let downloads = Downloads::new(4);
+        let mut fallback = provider(&backup, &downloads);
+        fallback.priority = 1;
+        let client = Client::new([
+            provider(&primary, &downloads),
+            provider(&peer, &downloads),
+            fallback,
+        ]);
+        let route = client.snapshot();
+        let id = "hedge@loopback";
+        let hint = HedgeHint {
+            provider: Some(0),
+            connection: None,
+        };
+        let held = tokio::time::timeout(
+            Duration::from_secs(1),
+            route[0]
+                .provider
+                .pool
+                .admission()
+                .acquire(crate::downloads::Request::Blocking, 2),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(client.can_hedge_for(id, 1024, hint));
+        let breaker = &route[1].breaker;
+        assert!(breaker.attempt(false).unwrap().finish(Outcome::Fatal));
+        assert!(!client.can_hedge_for(id, 1024, hint));
+        breaker.lapse();
+        assert!(client.can_hedge_for(id, 1024, hint));
+        assert!(
+            breaker.probe_due(),
+            "checking capacity must not reserve the probe"
+        );
+        client.missing.insert(route[1].group(), id);
+        assert!(!client.can_hedge_for(id, 1024, hint));
+        assert_eq!(client.missing_hits(), 0);
+        client.missing.insert(route[0].group(), id);
+        assert!(client.can_hedge_for(id, 1024, hint));
+        assert_eq!(client.missing_hits(), 0);
+        drop(held);
+    }
+
+    #[tokio::test]
+    async fn hedge_uses_the_original_provider_when_a_peer_has_no_permits() {
+        let corpus = Corpus::generate(1025, 1, 1024);
+        let id = &corpus.articles[0].message_id;
+        let a = LoopbackServer::start(corpus.articles.clone())
+            .await
+            .unwrap();
+        let b = LoopbackServer::start(corpus.articles.clone())
+            .await
+            .unwrap();
+        let busy = Downloads::new(1);
+        let client = Client::new([provider(&a, &Downloads::new(4)), provider(&b, &busy)]);
+        let held = tokio::time::timeout(
+            Duration::from_secs(1),
+            busy.acquire(crate::downloads::Request::Blocking, 1),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let hint = HedgeHint {
+            provider: Some(0),
+            connection: None,
+        };
+        assert!(client.can_hedge_for(id, 1024, hint));
+        let body = hedge_from(&client, id, hint.provider).await;
+        assert_eq!(body.data, corpus.data);
+        assert_eq!((a.body_commands(), b.body_commands()), (1, 0));
+        drop(held);
     }
 
     #[allow(clippy::unwrap_used)] // Test helper; panics are the assertions.
@@ -1356,6 +1864,8 @@ mod tests {
         refusing.refuse_logins(None);
         client.snapshot()[1].provider.pool.lapse_pause();
         let logins = refusing.logins();
+        hedge_from(&client, id, Some(0)).await;
+        assert_eq!(refusing.logins(), logins, "a hedge prefers a serving peer");
         for _ in 0..8 {
             client.body(id, Workload::Stream, None).await.unwrap();
         }
@@ -1423,11 +1933,16 @@ mod tests {
         assert!(breaker.attempt(true).unwrap().finish(Outcome::Fatal));
         breaker.lapse();
 
+        hedge_from(&client, &corpus.articles[0].message_id, Some(0)).await;
+        assert!(
+            breaker.probe_due(),
+            "the hedge left recovery to the next ordinary read"
+        );
         client
             .body(&corpus.articles[0].message_id, Workload::Stream, None)
             .await
             .unwrap();
-        assert_eq!((tripped.body_commands(), peer.body_commands()), (1, 0));
+        assert_eq!((tripped.body_commands(), peer.body_commands()), (1, 1));
         assert!(!breaker.is_open());
     }
 
@@ -2686,5 +3201,359 @@ mod tests {
         assert!(matches!(result, Err(Error::NotFound)), "{result:?}");
         assert_eq!(primary.body_commands(), 0);
         assert_eq!(empty.body_commands(), 1);
+    }
+
+    #[tokio::test]
+    async fn demoted_provider_sorts_behind_same_priority_peer_stays_available_on_430_and_recovers_on_probe()
+     {
+        let corpus = Corpus::generate(1025, 3, 1024);
+        // p0 has every article; p1 (same priority) lacks article 1; p2 (priority 1) has all.
+        let p0_srv = LoopbackServer::start(corpus.articles.clone())
+            .await
+            .unwrap();
+        let p1_srv =
+            LoopbackServer::start(vec![corpus.articles[0].clone(), corpus.articles[2].clone()])
+                .await
+                .unwrap();
+        let p2_srv = LoopbackServer::start(corpus.articles.clone())
+            .await
+            .unwrap();
+        let downloads = Downloads::new(8);
+
+        let mut p0 = provider(&p0_srv, &downloads);
+        p0.key = "p0".into();
+        p0.priority = 0;
+        let mut p1 = provider(&p1_srv, &downloads);
+        p1.key = "p1".into();
+        p1.priority = 0;
+        let mut p2 = provider(&p2_srv, &downloads);
+        p2.key = "p2".into();
+        p2.priority = 1;
+        let client = Client::new([p0, p1, p2]);
+
+        // Demote p0 for playback without tripping its circuit breaker.
+        {
+            let snap = client.snapshot();
+            snap[0].stall.demote();
+            assert!(snap[0].stall.is_demoted());
+            assert!(!snap[0].breaker.is_open());
+        }
+
+        // Normal playback routes to healthy same-priority p1 without touching demoted p0.
+        let got0 = client
+            .body(&corpus.articles[0].message_id, Workload::Stream, None)
+            .await
+            .unwrap();
+        assert_eq!(got0.data, corpus.data[..1024]);
+        assert_eq!(p0_srv.body_commands(), 0);
+        assert_eq!(p1_srv.body_commands(), 1);
+        assert_eq!(p2_srv.body_commands(), 0);
+
+        // Background health STAT still reaches p0 unaffected by playback demotion.
+        client
+            .stat(&corpus.articles[1].message_id, Workload::Health, None)
+            .await
+            .unwrap();
+
+        // Retention gap: p1 returns 430 for article 1; cascade falls back to demoted p0
+        // within priority 0 and never escalates to priority-1 p2.
+        let got1 = client
+            .body(&corpus.articles[1].message_id, Workload::Stream, None)
+            .await
+            .unwrap();
+        assert_eq!(got1.data, corpus.data[1024..2048]);
+        assert_eq!(p0_srv.body_commands(), 1);
+        assert_eq!(p2_srv.body_commands(), 0);
+        assert!(
+            client.snapshot()[0].stall.is_demoted(),
+            "fallback delivery while cooling down waits for the recovery probe"
+        );
+
+        // Once cooldown lapses, one prompt playback probe clears demotion.
+        client.snapshot()[0].stall.lapse();
+        assert!(client.snapshot()[0].stall.probe_due());
+        let got2 = client
+            .body(&corpus.articles[2].message_id, Workload::Stream, None)
+            .await
+            .unwrap();
+        assert_eq!(got2.data, corpus.data[2048..]);
+        assert_eq!(p0_srv.body_commands(), 2);
+        assert!(!client.snapshot()[0].stall.is_demoted());
+        assert_eq!(client.stats()[0].trips, 0);
+    }
+
+    #[tokio::test]
+    async fn parked_admission_waiters_wake_when_breaker_trips_or_stall_demotes() {
+        let corpus = Corpus::generate(1025, 2, 1024);
+        let p0_srv = LoopbackServer::start(corpus.articles.clone())
+            .await
+            .unwrap();
+        let p1_srv = LoopbackServer::start(corpus.articles.clone())
+            .await
+            .unwrap();
+
+        // Case 1: same-priority playback demotion wakes a parked read-ahead onto p1.
+        let p0_dl = Downloads::new(1);
+        let p1_dl = Downloads::new(1);
+        let mut p0 = timed(
+            &p0_srv,
+            &p0_dl,
+            Duration::from_secs(10),
+            Duration::from_secs(10),
+        );
+        p0.key = "p0".into();
+        p0.priority = 0;
+        let mut p1 = timed(
+            &p1_srv,
+            &p1_dl,
+            Duration::from_secs(10),
+            Duration::from_secs(10),
+        );
+        p1.key = "p1".into();
+        p1.priority = 0;
+        let client = Arc::new(Client::new([p0, p1]));
+
+        // Hold both slots so the waiter parks on p0, then release p1 before demoting p0.
+        let held_p0 = p0_dl
+            .acquire(crate::downloads::Request::Background, 1)
+            .await;
+        let held_p1 = p1_dl
+            .acquire(crate::downloads::Request::Background, 1)
+            .await;
+        let tracker = Arc::new(trace::SlotTracker::default());
+        let probe = Probe {
+            trace: None,
+            wait: None,
+            watch: None,
+            segment: 0,
+            hedge: false,
+            size: 0,
+            held: Some(Arc::clone(&tracker)),
+        };
+        let demand = Demand::read_ahead();
+        let fetch = tokio::spawn({
+            let client = Arc::clone(&client);
+            let id = corpus.articles[0].message_id.clone();
+            async move {
+                client
+                    .provider_stream_body(&id, Some(&probe), None, None, &demand)
+                    .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while tracker.active_providers() != vec![0] {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("waiter parked on p0");
+        drop(held_p1);
+
+        // Demoting p0 wakes the waiter immediately even while p0's permit stays held.
+        client.snapshot()[0].stall.demote();
+        let body = tokio::time::timeout(Duration::from_secs(1), fetch)
+            .await
+            .expect("demotion woke parked waiter")
+            .unwrap()
+            .unwrap();
+        assert_eq!(body.data, corpus.data[..1024]);
+        assert_eq!(p0_srv.body_commands(), 0);
+        assert_eq!(p1_srv.body_commands(), 1);
+        drop(held_p0);
+
+        // Case 2: circuit-breaker trip wakes a parked read-ahead onto priority-1 backup.
+        let p0_dl2 = Downloads::new(1);
+        let p1_dl2 = Downloads::new(1);
+        let mut b0 = timed(
+            &p0_srv,
+            &p0_dl2,
+            Duration::from_secs(10),
+            Duration::from_secs(10),
+        );
+        b0.key = "b0".into();
+        b0.priority = 0;
+        let mut b1 = timed(
+            &p1_srv,
+            &p1_dl2,
+            Duration::from_secs(10),
+            Duration::from_secs(10),
+        );
+        b1.key = "b1".into();
+        b1.priority = 1;
+        let client2 = Arc::new(Client::new([b0, b1]));
+        let held_b0 = p0_dl2
+            .acquire(crate::downloads::Request::Background, 1)
+            .await;
+        let tracker2 = Arc::new(trace::SlotTracker::default());
+        let probe2 = Probe {
+            trace: None,
+            wait: None,
+            watch: None,
+            segment: 1,
+            hedge: false,
+            size: 0,
+            held: Some(Arc::clone(&tracker2)),
+        };
+        let demand2 = Demand::read_ahead();
+        let fetch2 = tokio::spawn({
+            let client = Arc::clone(&client2);
+            let id = corpus.articles[1].message_id.clone();
+            async move {
+                client
+                    .provider_stream_body(&id, Some(&probe2), None, None, &demand2)
+                    .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while tracker2.active_providers() != vec![0] {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("waiter parked on b0");
+        assert!(
+            client2.snapshot()[0]
+                .breaker
+                .attempt(true)
+                .unwrap()
+                .finish(Outcome::Fatal)
+        );
+        let body2 = tokio::time::timeout(Duration::from_secs(1), fetch2)
+            .await
+            .expect("breaker trip woke parked waiter")
+            .unwrap()
+            .unwrap();
+        assert_eq!(body2.data, corpus.data[1024..]);
+        assert_eq!(p0_srv.body_commands(), 0);
+        assert_eq!(p1_srv.body_commands(), 2);
+        drop(held_b0);
+    }
+
+    #[tokio::test]
+    async fn blocking_read_stays_on_original_pool_when_same_priority_peer_is_also_full() {
+        let corpus = Corpus::generate(1025, 1, 1024);
+        let p0_srv = LoopbackServer::start(corpus.articles.clone())
+            .await
+            .unwrap();
+        let p1_srv = LoopbackServer::start(corpus.articles.clone())
+            .await
+            .unwrap();
+        let p0_dl = Downloads::new(1);
+        let p1_dl = Downloads::new(1);
+        let mut p0 = timed(
+            &p0_srv,
+            &p0_dl,
+            Duration::from_secs(10),
+            Duration::from_secs(10),
+        );
+        p0.key = "p0".into();
+        p0.priority = 0;
+        let mut p1 = timed(
+            &p1_srv,
+            &p1_dl,
+            Duration::from_secs(10),
+            Duration::from_secs(10),
+        );
+        p1.key = "p1".into();
+        p1.priority = 0;
+        let client = Arc::new(Client::new([p0, p1]));
+
+        // Both same-priority pools are full. Release p0 after the 400 ms deferral check
+        // while keeping p1 full; the blocking read must remain on p0 and finish promptly.
+        let held_p0 = p0_dl
+            .acquire(crate::downloads::Request::Background, 1)
+            .await;
+        let held_p1 = p1_dl
+            .acquire(crate::downloads::Request::Background, 1)
+            .await;
+        let fetch = tokio::spawn({
+            let client = Arc::clone(&client);
+            let id = corpus.articles[0].message_id.clone();
+            async move { client.body(&id, Workload::Stream, None).await }
+        });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        drop(held_p0);
+
+        let body = tokio::time::timeout(Duration::from_secs(1), fetch)
+            .await
+            .expect("blocking read must stay on p0 while p1 is also full")
+            .unwrap()
+            .unwrap();
+        assert_eq!(body.data, corpus.data);
+        assert_eq!(p0_srv.body_commands(), 1);
+        assert_eq!(p1_srv.body_commands(), 0);
+        drop(held_p1);
+    }
+
+    #[tokio::test]
+    async fn demoted_ready_peer_offers_hedge_capacity_and_rescues_saturated_healthy_peer() {
+        let corpus = Corpus::generate(1025, 2, 1024);
+        let p0_srv = LoopbackServer::start(corpus.articles.clone())
+            .await
+            .unwrap();
+        let p1_srv = LoopbackServer::start(corpus.articles.clone())
+            .await
+            .unwrap();
+        let (arrived, release) = p1_srv.hold_article(&corpus.articles[0].message_id);
+
+        let make = |srv: &LoopbackServer, key: &str| {
+            let endpoint = Endpoint::new(
+                "127.0.0.1",
+                srv.addr().port(),
+                TlsMode::Plain,
+                None,
+                Duration::from_secs(10),
+            )
+            .unwrap();
+            let config = PoolConfig {
+                max_connections: 1,
+                pipeline_depth: 1,
+                idle_timeout: Duration::from_secs(10),
+                min_connections: 0,
+            };
+            Provider {
+                pool: Pool::new(endpoint, config, Downloads::new(1)).unwrap(),
+                key: key.into(),
+                name: String::new(),
+                priority: 0,
+                backbone: None,
+            }
+        };
+        let client = Arc::new(Client::new([make(&p0_srv, "p0"), make(&p1_srv, "p1")]));
+        client.snapshot()[0].stall.demote();
+
+        // Primary read routes to healthy p1 and stalls on its sole socket.
+        let stalled = tokio::spawn({
+            let client = Arc::clone(&client);
+            let id = corpus.articles[0].message_id.clone();
+            async move { client.body(&id, Workload::Stream, None).await }
+        });
+        tokio::time::timeout(Duration::from_secs(2), arrived)
+            .await
+            .expect("primary read reached p1")
+            .unwrap();
+
+        let p1_id = client.snapshot()[1].id;
+        let p1_conn = client.stats()[1].connections[0].id;
+        let hint = HedgeHint {
+            provider: Some(p1_id),
+            connection: Some(p1_conn),
+        };
+        assert!(
+            client.can_hedge_for(&corpus.articles[0].message_id, 1024, hint),
+            "ready demoted same-priority peer must offer hedge capacity when healthy peer is saturated"
+        );
+        let rescued = tokio::time::timeout(
+            Duration::from_secs(2),
+            client.provider_hedge_with(&corpus.articles[0].message_id, None, None, None, hint),
+        )
+        .await
+        .expect("hedge must dispatch immediately to ready demoted p0 instead of deferring to saturated p1")
+        .unwrap();
+        assert_eq!(rescued.data, corpus.data[..1024]);
+        assert_eq!(p0_srv.body_commands(), 1);
+
+        stalled.abort();
+        drop(release);
     }
 }

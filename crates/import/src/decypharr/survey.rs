@@ -11,6 +11,7 @@ use std::os::unix::fs::MetadataExt as _;
 use std::path::{Component, Path, PathBuf};
 
 use super::appendstore::{StoreIndex, read_value_from};
+use super::apply::{Candidate, Manifest};
 use super::codec::{self, DecodeError};
 use super::config::{ArrSummary, Config, FolderNaming, ProviderCatalogSummary, custom_url_base_of};
 use super::meta::{self, Outcome, Skip};
@@ -34,18 +35,28 @@ pub struct LibraryLinks {
     pub matched_files: u64,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum QueueScan {
+    #[default]
+    Skipped,
+    Complete,
+    StagingIncomplete,
+}
+
 /// Complete read-only survey of a Decypharr data folder.
 #[derive(Debug, Default)]
 pub struct Survey {
     pub entries_db_version: u32,
     pub items_db_version: u32,
     pub queue_db_version: Option<u32>,
+    queue_scan: QueueScan,
     pub mount_dir: String,
     pub mount_type: String,
     pub folder_naming: FolderNaming,
     pub default_download_action: String,
     pub url_base: String,
     pub strm_enabled: bool,
+    pub strm_ready: bool,
     pub strm_delivery_mode: String,
     pub debrid_accounts: u64,
     pub providers: ProviderCatalogSummary,
@@ -71,7 +82,6 @@ pub struct Survey {
     pub queue_active_nzbs: u64,
     pub queue_failed_nzbs: u64,
     pub staged_nzb_files: u64,
-    pub staged_nzbs_incomplete: bool,
 
     pub offline_untrusted_tail: u64,
     pub offline_untrusted_tail_bytes: u64,
@@ -130,12 +140,23 @@ pub async fn survey_with_library_dirs(
     library_dirs: &[PathBuf],
     progress: impl Fn(Progress),
 ) -> Result<Survey, Error> {
-    progress(Progress::counting(Stage::Checking));
     let dir = dir.to_owned();
     let library_dirs = library_dirs.to_vec();
+    checking(progress, move |tx| {
+        survey_blocking(&dir, &library_dirs, tx, None)
+    })
+    .await
+}
 
-    let (tx, mut rx) = tokio::sync::watch::channel((0u64, None::<u64>));
-    let work = tokio::task::spawn_blocking(move || survey_blocking(&dir, &library_dirs, &tx));
+type JobProgress = tokio::sync::watch::Sender<(u64, Option<u64>)>;
+
+pub(super) async fn checking<T: Send + 'static>(
+    progress: impl Fn(Progress),
+    scan: impl FnOnce(&JobProgress) -> Result<T, Error> + Send + 'static,
+) -> Result<T, Error> {
+    progress(Progress::counting(Stage::Checking));
+    let (tx, mut rx) = tokio::sync::watch::channel((0, None));
+    let work = tokio::task::spawn_blocking(move || scan(&tx));
 
     while rx.changed().await.is_ok() {
         let (done, total) = *rx.borrow_and_update();
@@ -158,15 +179,19 @@ enum EntrySlot {
 }
 
 struct PendingFile {
+    file_id: String,
+    category: String,
+    added: i64,
     folder: String,
     filename: String,
     size: i64,
 }
 
-fn survey_blocking(
+pub(super) fn survey_blocking(
     dir: &Path,
     library_dirs: &[PathBuf],
-    progress: &tokio::sync::watch::Sender<(u64, Option<u64>)>,
+    progress: &JobProgress,
+    mut manifest: Option<&mut Manifest>,
 ) -> Result<Survey, Error> {
     let raw_config_path = dir.join("config.json");
     let root_canon = std::fs::canonicalize(dir).map_err(|e| {
@@ -208,23 +233,17 @@ fn survey_blocking(
 
     let entries_store = StoreIndex::open(&root_canon, &db_canon.join("entries.db"), "entries")?;
     let items_store = StoreIndex::open(&root_canon, &db_canon.join("items.db"), "items")?;
-    let queue_store = match StoreIndex::open(&root_canon, &db_canon.join("queue.db"), "queue") {
-        Ok(store) => Some(store),
-        Err(Error::NoDatabase(_)) => None,
-        Err(err) => return Err(err),
-    };
-
     let folder_naming = config.folder_naming();
     let mut s = Survey {
         entries_db_version: entries_store.version,
         items_db_version: items_store.version,
-        queue_db_version: queue_store.as_ref().map(|q| q.version),
         mount_dir: config.mount_dir().to_owned(),
         mount_type: config.mount.kind.clone(),
         folder_naming,
         default_download_action: config.default_download_action().to_owned(),
         url_base: config.url_base.clone(),
         strm_enabled: config.strm.enabled,
+        strm_ready: config.strm_active() && config.can_sign_streams(),
         strm_delivery_mode: config.strm.delivery_mode.clone(),
         debrid_accounts: u64::try_from(config.debrids.len()).unwrap_or(u64::MAX),
         providers: config.provider_catalog_summary(),
@@ -232,12 +251,25 @@ fn survey_blocking(
         ..Survey::default()
     };
 
-    if let Some(queue) = &queue_store {
-        (s.queue_active_nzbs, s.queue_failed_nzbs) = count_queue_nzbs(queue)?;
+    // The queue is diagnostic only. It cannot affect completed files on startup.
+    if manifest.is_none() {
+        match StoreIndex::open(&root_canon, &db_canon.join("queue.db"), "queue") {
+            Ok(queue) => {
+                s.queue_db_version = Some(queue.version);
+                (s.queue_active_nzbs, s.queue_failed_nzbs) = count_queue_nzbs(&queue)?;
+            }
+            Err(Error::NoDatabase(_)) => {}
+            Err(err) => return Err(err),
+        }
+        let nzbs_dir = root_canon.join("usenet").join("nzbs");
+        let (staged, incomplete) = count_staged_nzbs(&root_canon, &nzbs_dir);
+        s.staged_nzb_files = staged;
+        s.queue_scan = if incomplete {
+            QueueScan::StagingIncomplete
+        } else {
+            QueueScan::Complete
+        };
     }
-
-    let nzbs_dir = root_canon.join("usenet").join("nzbs");
-    (s.staged_nzb_files, s.staged_nzbs_incomplete) = count_staged_nzbs(&root_canon, &nzbs_dir);
 
     // Inventory `.meta` files on disk so we can classify v2 vs legacy and report unmatched ones.
     let meta_files = scan_meta_dir(&meta_canon, &mut s);
@@ -252,6 +284,9 @@ fn survey_blocking(
     for key in entry_keys {
         let live = &entries_store.entries[key];
         let raw = read_value_from(&mut entries_reader, live, "entries")?;
+        if let Some(m) = &mut manifest {
+            m.record(key, &raw);
+        }
         let entry = proto::decode_entry(&raw).map_err(|reason| Error::Database {
             name: "entries",
             reason,
@@ -296,6 +331,9 @@ fn survey_blocking(
     for item_key in item_keys {
         let live = &items_store.entries[item_key];
         let raw = read_value_from(&mut items_reader, live, "items")?;
+        if let Some(m) = &mut manifest {
+            m.record(item_key, &raw);
+        }
         let item = proto::decode_entry_item(&raw).map_err(|reason| Error::Database {
             name: "items",
             reason,
@@ -414,10 +452,16 @@ fn survey_blocking(
 
             if rec.entry.action.eq_ignore_ascii_case("download") {
                 s.record_skip(Skip::LocalDownload, file_size);
+                if let Some(m) = &mut manifest {
+                    m.skip(folder, filename, Skip::LocalDownload.reason());
+                }
                 continue;
             }
             if file_proto.has_byte_range || entry_file.has_byte_range {
                 s.record_skip(Skip::UnexpectedByteRange, file_size);
+                if let Some(m) = &mut manifest {
+                    m.skip(folder, filename, Skip::UnexpectedByteRange.reason());
+                }
                 continue;
             }
 
@@ -425,9 +469,20 @@ fn survey_blocking(
                 .entry(rec.entry.info_hash.clone())
                 .or_default()
                 .push(PendingFile {
+                    file_id: entry_file.id.clone(),
                     folder: folder.to_owned(),
                     filename: filename.to_owned(),
                     size: file_size,
+                    category: rec.entry.category.clone(),
+                    added: [
+                        file_proto.added_on_unix,
+                        entry_file.added_on_unix,
+                        rec.entry.added_on_unix,
+                        rec.entry.created_at_unix,
+                    ]
+                    .into_iter()
+                    .find(|&t| t > 0)
+                    .unwrap_or_default(),
                 });
         }
     }
@@ -446,6 +501,7 @@ fn survey_blocking(
             &files,
             &mut s,
             &mut importable_paths,
+            manifest.as_deref_mut(),
         );
         let done = u64::try_from(idx + 1).unwrap_or(u64::MAX);
         if done.is_multiple_of(32) || done == total_jobs {
@@ -466,10 +522,14 @@ fn survey_blocking(
         s.library_links = Some(scan_library_dirs(library_dirs, mount, &importable_paths));
     }
 
+    if let Some(m) = manifest {
+        m.root = root_canon;
+        m.config = config;
+    }
     Ok(s)
 }
 
-fn read_config(root_canon: &Path, path: &Path) -> Result<Config, Error> {
+pub(super) fn read_config(root_canon: &Path, path: &Path) -> Result<Config, Error> {
     let bytes =
         read_regular_limited(root_canon, path, MAX_CONFIG_BYTES).map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => Error::NoConfig(path.to_owned()),
@@ -625,6 +685,20 @@ fn scan_meta_dir(meta_canon: &Path, s: &mut Survey) -> HashSet<String> {
     stems
 }
 
+fn fail_job(
+    s: &mut Survey,
+    files: &[PendingFile],
+    mut manifest: Option<&mut Manifest>,
+    reason: &'static str,
+) {
+    for file in files {
+        s.record_failure(reason);
+        if let Some(m) = &mut manifest {
+            m.skip(&file.folder, &file.filename, reason);
+        }
+    }
+}
+
 fn classify_job(
     root_canon: &Path,
     meta_canon: &Path,
@@ -632,15 +706,14 @@ fn classify_job(
     files: &[PendingFile],
     s: &mut Survey,
     importable_paths: &mut HashSet<(String, String)>,
+    mut manifest: Option<&mut Manifest>,
 ) {
     if !is_safe_component(job_id) {
         tracing::warn!(
             reason = "unsafe job id in entries database",
             "skipping Decypharr job"
         );
-        for _ in files {
-            s.record_failure("unsafe job id in entries database");
-        }
+        fail_job(s, files, manifest, "unsafe job id in entries database");
         return;
     }
 
@@ -654,13 +727,12 @@ fn classify_job(
                 "unreadable .meta file"
             };
             tracing::warn!(job_id = %job_id, reason, "skipping Decypharr job");
-            for _ in files {
-                s.record_failure(reason);
-            }
+            fail_job(s, files, manifest, reason);
             return;
         }
     };
 
+    let digest = manifest.as_mut().map(|m| m.metadata(job_id, &bytes));
     let nzb_meta = match codec::decode_v2(&bytes) {
         Ok(m) => m,
         Err(DecodeError::LegacyProto) => {
@@ -671,14 +743,19 @@ fn classify_job(
             );
             for file in files {
                 s.record_skip(Skip::LegacyMetaFormat, file.size);
+                if let Some(m) = &mut manifest {
+                    m.skip(
+                        &file.folder,
+                        &file.filename,
+                        Skip::LegacyMetaFormat.reason(),
+                    );
+                }
             }
             return;
         }
         Err(DecodeError::Corrupt(reason)) => {
             tracing::warn!(job_id = %job_id, reason, "skipping Decypharr job");
-            for _ in files {
-                s.record_failure(reason);
-            }
+            fail_job(s, files, manifest, reason);
             return;
         }
     };
@@ -686,9 +763,7 @@ fn classify_job(
     if !nzb_meta.id.is_empty() && !nzb_meta.id.eq_ignore_ascii_case(job_id) {
         const REASON: &str = "job id in .meta disagrees with entry";
         tracing::warn!(job_id = %job_id, reason = REASON, "skipping Decypharr job");
-        for _ in files {
-            s.record_failure(REASON);
-        }
+        fail_job(s, files, manifest, REASON);
         return;
     }
 
@@ -704,15 +779,18 @@ fn classify_job(
         );
         for file in files {
             s.record_skip(Skip::IncompleteJob, file.size);
+            if let Some(m) = &mut manifest {
+                m.skip(&file.folder, &file.filename, Skip::IncompleteJob.reason());
+            }
         }
         return;
     }
 
     // Index non-deleted files by exact name, flagging duplicates so we never silently pick
     // between two conflicting segment maps.
-    let mut live_files: HashMap<&str, Option<&codec::NzbFileMeta>> = HashMap::new();
+    let mut live_files: HashMap<&str, Option<usize>> = HashMap::new();
     let mut deleted_names: HashSet<&str> = HashSet::new();
-    for meta_file in &nzb_meta.files {
+    for (index, meta_file) in nzb_meta.files.iter().enumerate() {
         if meta_file.is_deleted {
             deleted_names.insert(meta_file.name.as_str());
             continue;
@@ -720,7 +798,7 @@ fn classify_job(
         live_files
             .entry(meta_file.name.as_str())
             .and_modify(|slot| *slot = None)
-            .or_insert(Some(meta_file));
+            .or_insert(Some(index));
     }
 
     for pending in files {
@@ -729,16 +807,32 @@ fn classify_job(
                 s.visible_files_deleted += 1;
                 s.visible_files_nzb = s.visible_files_nzb.saturating_sub(1);
             } else {
-                s.record_failure("file missing from .meta");
+                fail_job(
+                    s,
+                    std::slice::from_ref(pending),
+                    manifest.as_deref_mut(),
+                    "file missing from .meta",
+                );
             }
             continue;
         };
-        let Some(meta_file) = slot else {
-            s.record_failure("duplicate file name in .meta");
+        let Some(&index) = slot.as_ref() else {
+            fail_job(
+                s,
+                std::slice::from_ref(pending),
+                manifest.as_deref_mut(),
+                "duplicate file name in .meta",
+            );
             continue;
         };
+        let meta_file = &nzb_meta.files[index];
         if pending.size > 0 && meta_file.size != pending.size {
-            s.record_failure("file size in items.db disagrees with .meta");
+            fail_job(
+                s,
+                std::slice::from_ref(pending),
+                manifest.as_deref_mut(),
+                "file size in items.db disagrees with .meta",
+            );
             continue;
         }
 
@@ -747,7 +841,6 @@ fn classify_job(
                 s.offline_untrusted_tail += 1;
                 s.offline_untrusted_tail_bytes =
                     s.offline_untrusted_tail_bytes.saturating_add(fm.size());
-                importable_paths.insert((pending.folder.clone(), pending.filename.clone()));
             }
             Outcome::Probe { estimated_probes } => {
                 s.needs_probe += 1;
@@ -755,10 +848,46 @@ fn classify_job(
                     s.needs_probe_bytes = s.needs_probe_bytes.saturating_add(n);
                 }
                 s.estimated_probes = s.estimated_probes.saturating_add(estimated_probes);
-                importable_paths.insert((pending.folder.clone(), pending.filename.clone()));
             }
-            Outcome::Skipped(skip) => s.record_skip(skip, meta_file.size),
-            Outcome::Failed(reason) => s.record_failure(reason),
+            Outcome::Skipped(skip) => {
+                s.record_skip(skip, meta_file.size);
+                if let Some(m) = &mut manifest {
+                    m.skip(&pending.folder, &pending.filename, skip.reason());
+                }
+                continue;
+            }
+            Outcome::Failed(reason) => {
+                s.record_failure(reason);
+                if let Some(m) = &mut manifest {
+                    m.skip(&pending.folder, &pending.filename, reason);
+                }
+                continue;
+            }
+        }
+        if let (Some(m), Some(digest)) = (&mut manifest, digest) {
+            let category = if pending.category.is_empty() {
+                &nzb_meta.category
+            } else {
+                &pending.category
+            };
+            m.select(
+                job_id,
+                digest,
+                Candidate {
+                    file_id: pending.file_id.clone(),
+                    filename: pending.filename.clone(),
+                    index,
+                    folder: pending.folder.clone(),
+                    category: category.clone(),
+                    added: if pending.added > 0 {
+                        pending.added
+                    } else {
+                        nzb_meta.added_on_unix
+                    },
+                },
+            );
+        } else {
+            importable_paths.insert((pending.folder.clone(), pending.filename.clone()));
         }
     }
 }
@@ -773,7 +902,8 @@ fn scan_library_dirs(
     let mut visited_dirs: HashSet<(u64, u64)> = HashSet::new();
 
     for root in roots {
-        let Ok(meta) = std::fs::symlink_metadata(root) else {
+        // A configured root can be a symlink. Never descend through one below it.
+        let Ok(meta) = std::fs::metadata(root) else {
             out.roots_unreadable += 1;
             continue;
         };
@@ -906,8 +1036,12 @@ impl fmt::Display for Survey {
             "  databases: entries.db v{}, items.db v{}, queue.db {}",
             self.entries_db_version,
             self.items_db_version,
-            self.queue_db_version
-                .map_or_else(|| "absent".to_owned(), |v| format!("v{v}"))
+            if self.queue_scan == QueueScan::Skipped {
+                "not inspected".to_owned()
+            } else {
+                self.queue_db_version
+                    .map_or_else(|| "absent".to_owned(), |v| format!("v{v}"))
+            }
         )?;
         let mount_label = if self.mount_dir.is_empty() {
             "(unset)"
@@ -951,11 +1085,13 @@ impl fmt::Display for Survey {
             self.unmatched_meta_files,
             self.meta_bad_jobs
         )?;
-        writeln!(
-            f,
-            "  queue: {} active NZBs, {} failed NZBs, {} staged NZB jobs",
-            self.queue_active_nzbs, self.queue_failed_nzbs, self.staged_nzb_files
-        )?;
+        if self.queue_scan != QueueScan::Skipped {
+            writeln!(
+                f,
+                "  queue: {} active NZBs, {} failed NZBs, {} staged NZB jobs",
+                self.queue_active_nzbs, self.queue_failed_nzbs, self.staged_nzb_files
+            )?;
+        }
         if self.folder_name_mismatches > 0 {
             writeln!(
                 f,
@@ -1067,9 +1203,11 @@ impl fmt::Display for Survey {
                 "direct mount mode (action=none) detected: switch to symlinks before migrating",
             );
         }
-        if self.strm_enabled {
+        if self.strm_enabled && !self.strm_ready {
+            notes.push("STRM export needs the original signing secret, export path and a valid URL base in config.json");
+        } else if self.strm_ready {
             notes.push(
-                "STRM export is enabled: STRM cutover is not yet supported by symlink migration",
+                "STRM export is enabled. Mount the original export read-only at strm.path and use a separate writable copy as a library folder. Check the source signing key and URL base before cutover.",
             );
         }
         if custom_url_base_of(&self.url_base).is_some() {
@@ -1082,7 +1220,7 @@ impl fmt::Display for Survey {
                 "active or staged NZB jobs present: drain the Decypharr queue before cutover",
             );
         }
-        if self.staged_nzbs_incomplete {
+        if self.queue_scan == QueueScan::StagingIncomplete {
             notes.push("could not read all of usenet/nzbs; staged jobs may exist");
         }
         if self.meta_dir_incomplete || self.meta_unreadable_files > 0 {
@@ -1290,7 +1428,7 @@ mod tests {
         write_test_store(&dir.join("db/items.db"), &[("300", &item.encode_to_vec())]);
 
         let (tx, _rx) = tokio::sync::watch::channel((0, None));
-        let report = survey_blocking(&dir, &[], &tx).unwrap();
+        let report = survey_blocking(&dir, &[], &tx, None).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
 
         assert_eq!(
@@ -1395,7 +1533,7 @@ mod tests {
         );
 
         let (tx, _rx) = tokio::sync::watch::channel((0, None));
-        let report = survey_blocking(&dir, &[], &tx).unwrap();
+        let report = survey_blocking(&dir, &[], &tx, None).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
 
         assert_eq!(report.visible_files_nzb, 6);

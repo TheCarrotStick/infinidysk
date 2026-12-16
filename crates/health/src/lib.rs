@@ -128,14 +128,28 @@ pub enum LinkRemoval {
 /// Removes the library links of one repaired item before its re-search.
 pub type LinkRemover = Arc<dyn Fn(&Item) -> BoxFuture<'static, LinkRemoval> + Send + Sync>;
 
+/// Whether a verified client protects a category during health checks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CategoryMatch {
+    Owned,
+    Other,
+    /// Discovery or a settings update is in progress, or discovery can retry.
+    Pending,
+    /// A permanent discovery failure spends the normal repair budget.
+    Failed(String),
+}
+
+type CategoryOwner = Box<dyn Fn(&Arr, &str) -> CategoryMatch + Send + Sync>;
+
 pub struct Health {
+    category_owner: CategoryOwner,
     db: Db,
     client: Arc<Client>,
     arr: watch::Receiver<Vec<Arr>>,
     settings: watch::Receiver<Settings>,
     importing: Gate,
     streaming: Arc<dyn Fn() -> bool + Send + Sync>,
-    in_use: Box<dyn Fn(ItemId) -> bool + Send + Sync>,
+    repair_delay: Box<dyn Fn(ItemId, bool) -> Option<Duration> + Send + Sync>,
     analyzer: Option<Analyzer>,
     /// Removes an item's library links before a re-search whose media needs them gone.
     link_removal: Option<LinkRemover>,
@@ -181,9 +195,10 @@ impl Health {
             client,
             arr,
             settings,
+            category_owner: Box::new(|_, _| CategoryMatch::Other),
             importing: Box::new(|| false),
             streaming: Arc::new(|| false),
-            in_use: Box::new(|_| false),
+            repair_delay: Box::new(|_, _| None),
             analyzer: None,
             link_removal: None,
             http,
@@ -193,6 +208,16 @@ impl Health {
             wake: Notify::new(),
             par2: false,
         })
+    }
+
+    /// Checks whether a verified client uses the given category folder.
+    #[must_use]
+    pub fn with_category_owner(
+        mut self,
+        lookup: impl Fn(&Arr, &str) -> CategoryMatch + Send + Sync + 'static,
+    ) -> Self {
+        self.category_owner = Box::new(lookup);
+        self
     }
 
     /// Pauses health work while `importing` and lowers probe concurrency while
@@ -212,10 +237,14 @@ impl Health {
         (self.streaming)()
     }
 
-    /// Holds back the repair of a file while `in_use` says it is open.
+    /// Recheck open handles and recent reads before each destructive action.
+    /// The second argument lets an explicit request skip startup grace.
     #[must_use]
-    pub fn with_in_use(mut self, in_use: impl Fn(ItemId) -> bool + Send + Sync + 'static) -> Self {
-        self.in_use = Box::new(in_use);
+    pub fn with_repair_delay(
+        mut self,
+        delay: impl Fn(ItemId, bool) -> Option<Duration> + Send + Sync + 'static,
+    ) -> Self {
+        self.repair_delay = Box::new(delay);
         self
     }
 

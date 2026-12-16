@@ -14,6 +14,52 @@ use crate::{
 /// Bound the descriptors held for one atomic publication.
 pub const MAX_PATCHES: usize = 1024;
 
+/// Visit the patches in an offline SQLite rollback copy without migrating
+/// it. The caller excludes writers and checks for journals before opening.
+/// Discard the entire result if a read fails or the visitor stops early.
+pub async fn rollback_patch_ids(
+    path: &std::path::Path,
+    mut visit: impl FnMut(infinidysk_core::PatchId) -> bool,
+) -> Result<(), Error> {
+    use futures_util::TryStreamExt as _;
+    use sqlx::{ConnectOptions as _, sqlite::SqliteConnectOptions};
+
+    let mut conn = SqliteConnectOptions::new()
+        .filename(path)
+        .read_only(true)
+        .immutable(true)
+        .connect()
+        .await?;
+    let (version, dirty, patches): (i64, bool, bool) = sqlx::query_as(
+        "SELECT MAX(version), EXISTS(SELECT 1 FROM _sqlx_migrations WHERE NOT success), \
+         EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'repair_patches') \
+         FROM _sqlx_migrations",
+    )
+    .fetch_one(&mut conn)
+    .await?;
+    // Migration 10 introduced repair_patches. A contradictory catalog
+    // cannot prove which repairs the saved database needs.
+    if dirty
+        || !(1..=crate::latest_sqlite_schema()).contains(&version)
+        || patches != (version >= 10)
+    {
+        return Err(Error::Corrupt("unrecognized rollback database version"));
+    }
+    if patches {
+        // A malformed ID fails decoding without buffering an oversized value.
+        let mut rows = sqlx::query_scalar::<_, Uuid>(
+            "SELECT CASE WHEN typeof(id) = 'blob' AND length(id) = 16 THEN id END FROM repair_patches",
+        ).fetch(&mut conn);
+        while let Some(id) = rows.try_next().await? {
+            if !visit(infinidysk_core::PatchId(id)) {
+                return Err(Error::Interrupted);
+            }
+        }
+    }
+    conn.close().await?;
+    Ok(())
+}
+
 /// Changed repair bytes start structural evidence over; the hold stays until a walk clears it.
 const FORGET_DEFECTS: &str = "UPDATE media_probes SET defect_offset = NULL, defect_size = NULL, \
      defect_seen_at = NULL, defect_source = NULL \
@@ -56,6 +102,25 @@ pub(crate) const ITEM: &str = "SELECT b.id, b.generation, m.id, m.generation FRO
     WHERE i.id = $1 AND i.kind <> 1";
 pub(crate) const QUEUE: &str = "SELECT b.id, b.generation FROM queue q \
     JOIN blobs b ON b.id = q.nzb_blob WHERE q.id = $1";
+
+// Leaving Repairing (4) makes the file checkable. Give those checks a new
+// revision, but remember the Arr step's revision across further resets and
+// wake-ups. Hidden (5) files stay hidden and keep their reconciliation step.
+macro_rules! reset_patch_items {
+    ($filter:literal) => {
+        concat!(
+            "UPDATE items SET reset_repair_request = CASE WHEN health_state = 4 THEN repair_request \
+             ELSE reset_repair_request END, \
+             repair_request = repair_request + CASE WHEN health_state = 5 THEN 0 ELSE 1 END, \
+             health_state = CASE WHEN health_state = 5 THEN 5 ELSE 0 END, \
+             next_health_check = 0, recheck_requested = CASE WHEN recheck_requested = 2 THEN 2 ELSE 1 END, \
+             blocklist_arr = NULL, blocklist_since = NULL, \
+             user_action = CASE WHEN health_state = 6 THEN NULL ELSE user_action END, \
+             user_action_at = CASE WHEN health_state = 6 THEN NULL ELSE user_action_at END \
+             WHERE health_state <> 7 AND ", $filter
+        )
+    };
+}
 
 macro_rules! capture {
     ($executor:expr, $owner:expr) => {
@@ -212,7 +277,9 @@ impl Db {
     /// Makes every file of the NZB that owns repair `id` due for a check, forgetting any
     /// blocklisted release: the repaired metadata starts a new repair.
     pub async fn recheck_missing_repair(&self, id: infinidysk_core::PatchId) -> Result<(), Error> {
-        on!(self, pool => sqlx::query("UPDATE items SET health_state = CASE WHEN health_state = 5 THEN 5 ELSE 0 END, next_health_check = 0, recheck_requested = CASE WHEN recheck_requested = 2 THEN 2 ELSE 1 END, blocklist_arr = NULL, blocklist_since = NULL, user_action = CASE WHEN health_state = 6 THEN NULL ELSE user_action END, user_action_at = CASE WHEN health_state = 6 THEN NULL ELSE user_action_at END WHERE health_state <> 7 AND nzb_blob = (SELECT nzb_blob FROM repair_patches WHERE id = $1)")
+        let sql =
+            reset_patch_items!("nzb_blob = (SELECT nzb_blob FROM repair_patches WHERE id = $1)");
+        on!(self, pool => sqlx::query(sql)
             .bind(id.0).execute(pool).await?.rows_affected());
         Ok(())
     }
@@ -306,7 +373,7 @@ impl Db {
                 tx.rollback().await?;
                 return Ok(Vec::new());
             };
-            let items = sqlx::query_as("UPDATE items SET health_state = CASE WHEN health_state = 5 THEN 5 ELSE 0 END, next_health_check = 0, recheck_requested = CASE WHEN recheck_requested = 2 THEN 2 ELSE 1 END, blocklist_arr = NULL, blocklist_since = NULL, user_action = CASE WHEN health_state = 6 THEN NULL ELSE user_action END, user_action_at = CASE WHEN health_state = 6 THEN NULL ELSE user_action_at END WHERE nzb_blob = $1 AND kind <> 1 AND health_state <> 7 RETURNING id, path")
+            let items = sqlx::query_as(reset_patch_items!("nzb_blob = $1 AND kind <> 1 RETURNING id, path"))
                 .bind(nzb).fetch_all(&mut *tx).await?;
             sqlx::query(FORGET_DEFECTS).bind(nzb).execute(&mut *tx).await?;
             let committed = tx.commit().await;

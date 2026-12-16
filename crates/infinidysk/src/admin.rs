@@ -62,6 +62,7 @@ pub struct Admin {
     pub queue: Arc<Queue>,
     pub client: Arc<Client>,
     pub vfs: Arc<Vfs>,
+    pub(crate) pins: crate::pins::Pins,
     pub health: Arc<Health>,
     pub repairs: Arc<crate::repair::Repairs>,
     pub live: Live,
@@ -146,6 +147,11 @@ pub struct Admin {
         health::get_action_needed,
         health::get_action_needed_ids,
         health::post_action_needed,
+        crate::pins::api::put_pin,
+        crate::pins::api::delete_pin,
+        crate::pins::api::get_pin,
+        crate::pins::api::get_pins,
+        crate::pins::api::resolve_file,
         files::get_files,
         files::get_file,
         files::post_check,
@@ -211,7 +217,9 @@ pub struct Admin {
         library::post_library_revoke_keys,
         library::post_library_legacy_stop,
         library::post_library_altmount_paths_stop,
+        library::post_library_decypharr_paths_stop,
         library::post_library_altmount_strm_stop,
+        library::post_library_decypharr_strm_stop,
         maintenance::get_maintenance,
         maintenance::post_run,
         maintenance::post_cancel,
@@ -365,6 +373,14 @@ pub fn router(admin: Arc<Admin>, auth: Arc<Auth>) -> Router {
             get(health::get_action_needed_ids),
         )
         .route("/api/v1/files", get(files::get_files))
+        .route("/api/v1/files/resolve", get(crate::pins::api::resolve_file))
+        .route(
+            "/api/v1/files/{id}/pin",
+            get(crate::pins::api::get_pin)
+                .put(crate::pins::api::put_pin)
+                .delete(crate::pins::api::delete_pin),
+        )
+        .route("/api/v1/pins", get(crate::pins::api::get_pins))
         .route(
             "/api/v1/files/{id}",
             get(files::get_file).delete(files::delete_file),
@@ -463,12 +479,20 @@ pub fn router(admin: Arc<Admin>, auth: Arc<Auth>) -> Router {
             post(library::post_library_legacy_stop),
         )
         .route(
+            "/api/v1/library/decypharr/paths/stop",
+            post(library::post_library_decypharr_paths_stop),
+        )
+        .route(
             "/api/v1/library/altmount/paths/stop",
             post(library::post_library_altmount_paths_stop),
         )
         .route(
             "/api/v1/library/altmount/strm/stop",
             post(library::post_library_altmount_strm_stop),
+        )
+        .route(
+            "/api/v1/library/decypharr/strm/stop",
+            post(library::post_library_decypharr_strm_stop),
         )
         .route("/api/v1/maintenance", get(maintenance::get_maintenance))
         .route("/api/v1/maintenance/cancel", post(maintenance::post_cancel))

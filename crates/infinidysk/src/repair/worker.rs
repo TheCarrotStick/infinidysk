@@ -70,6 +70,8 @@ pub(super) enum Outcome {
     /// Another repair changed stored articles during a check of an unchanged file.
     /// The check runs again at once and does not count.
     Restarted,
+    /// A previous publication still holds an item or the last refresh slot.
+    RefreshBusy,
     Cancelled,
     Unavailable(String),
     /// Provider, storage or time-limit failure, retried after the cooldown.
@@ -88,7 +90,10 @@ pub(super) struct Finish {
 
 impl Outcome {
     pub(super) fn finish(self, attempts: i32, now: i64) -> Option<Finish> {
-        let yielded = matches!(self, Self::Yielded | Self::Interrupted | Self::Restarted);
+        let yielded = matches!(
+            self,
+            Self::Yielded | Self::Interrupted | Self::Restarted | Self::RefreshBusy
+        );
         let hashes = |hash_only| if hash_only { HASH_ONLY } else { "" }.to_owned();
         let (state, reason, retry, outcome) = match self {
             Self::Escalated => return None,
@@ -114,6 +119,12 @@ impl Outcome {
                 Some(now),
                 0,
             ),
+            Self::RefreshBusy => (
+                4,
+                "Waiting for a previous FUSE refresh.".to_owned(),
+                Some(now + 60_000),
+                0,
+            ),
             Self::Cancelled => (6, "cancelled".to_owned(), None, 0),
             Self::Unavailable(reason) => (5, reason, None, 0),
             Self::Failed(reason) if attempts < ATTEMPTS => (4, reason, Some(now + COOLDOWN_MS), 0),
@@ -132,7 +143,7 @@ impl Outcome {
 pub(super) struct Progress {
     pub(super) memory: usize,
     pub(super) store_bytes: u64,
-    phase: Mutex<&'static str>,
+    phase: Arc<Mutex<&'static str>>,
     watch: Arc<infinidysk_core::wait::Watch>,
     stored: AtomicU64,
     verified: AtomicU64,
@@ -147,7 +158,7 @@ impl Default for Progress {
         Self {
             memory: MEMORY_BYTES,
             store_bytes: STORE_BYTES,
-            phase: Mutex::new(""),
+            phase: Arc::new(Mutex::new("")),
             watch: Arc::default(),
             stored: AtomicU64::default(),
             verified: AtomicU64::default(),
@@ -244,10 +255,13 @@ impl Repairs {
             tracing::warn!(reason = %error, "repair requests could not be resumed");
             tokio::select! { () = cancel.cancelled() => return, () = tokio::time::sleep(Duration::from_secs(5)) => {} }
         }
+        // A dropped worker must also release any pending kernel refreshes.
+        let _stop_refresh = publisher.shutdown.clone().drop_guard();
         tokio::join!(
             self.run_lane(&client, &publisher, &health, &cancel, true),
             self.run_lane(&client, &publisher, &health, &cancel, false),
         );
+        publisher.shutdown().await;
     }
 
     async fn run_lane(
@@ -299,7 +313,7 @@ impl Repairs {
         }
     }
 
-    async fn attempt(
+    pub(super) async fn attempt(
         self: &Arc<Self>,
         client: &Arc<Client>,
         publisher: &Publisher,
@@ -339,6 +353,7 @@ impl Repairs {
             _ if stopped.is_cancelled() && cancel.is_cancelled() => Outcome::Interrupted,
             _ if expired => Outcome::Failed("repair time limit reached".to_owned()),
             _ if stopped.is_cancelled() => Outcome::Cancelled,
+            Err(error) if error.is::<super::publish::RefreshBusy>() => Outcome::RefreshBusy,
             Err(error) => match error.downcast_ref::<Unavailable>() {
                 Some(Unavailable(detail)) => match progress.current_phase() {
                     "" => Outcome::Unavailable(format!("repair unavailable: {detail}")),
@@ -382,6 +397,7 @@ impl Repairs {
                 let stale = observed.is_some() && stable.is_none();
                 if finish.yielded || stale {
                     // One statement, so a failed save cannot defer without the refund.
+                    let now = now_ms();
                     return self
                         .db
                         .yield_par2(
@@ -394,7 +410,8 @@ impl Repairs {
                             },
                             transferred,
                             stored,
-                            now_ms(),
+                            now,
+                            finish.retry.unwrap_or(now),
                         )
                         .await;
                 }
@@ -526,6 +543,9 @@ impl Repairs {
         let nzb = job
             .nzb_blob
             .context(unavailable("original NZB is missing"))?;
+        if publisher.vfs.repair_publication_busy(BlobId(nzb)) {
+            return Ok(Outcome::RefreshBusy);
+        }
         let owner = if let Some(id) = job.item_id {
             infinidysk_db::repair::Owner::Item(infinidysk_core::ItemId(id))
         } else {
@@ -606,7 +626,8 @@ impl Repairs {
         let total_memory = progress.memory;
         // Eviction makes room before writes, so the whole store is the allowance.
         let retained_bytes = progress.store_bytes;
-        progress.phase("Discovering PAR2 files");
+        progress.phase("Checking original NZB");
+        let phase = Arc::clone(&progress.phase);
         let (nzb, reader, parity, nzb_bytes, mut limits) =
             tokio::task::spawn_blocking(move || -> Result<_> {
                 let decoded = blob::decode_nzb_limited(&raw, 16_000_000).context(unavailable(
@@ -635,6 +656,8 @@ impl Repairs {
                     comparisons: 10_000_000,
                     retained_bytes,
                 };
+                // The current phase also appears in the saved stop reason.
+                *phase.lock().unwrap_or_else(PoisonError::into_inner) = "Discovering PAR2 files";
                 let (reader, parity, limits, _) = runtime
                     .block_on(repair::discover_with_parity(
                         &client_for_discovery,
@@ -827,7 +850,7 @@ impl Repairs {
             );
             progress.phase("Publishing repaired articles");
             let mut publisher = publisher.clone();
-            publisher.claim = metadata_changed.then(|| job.claim());
+            publisher.claim = Some(job.claim());
             let published = publisher
                 .publish(source.clone(), receipts, metadata, cancel)
                 .await?;
@@ -901,16 +924,6 @@ impl Repairs {
             staging = Arc::clone(&self.lifecycle).lock_owned() => staging,
             () = cancel.cancelled() => anyhow::bail!("repair stopped before saving articles"),
         };
-        // A retained older database may still read any stored repair, so keep them all.
-        let retained = self.retains_old_database().await?;
-        let full = move || -> anyhow::Error {
-            unavailable(if retained {
-                "the repair store is full, and a retained older database still uses its repairs"
-            } else {
-                "repaired articles exceed the repair store"
-            })
-            .into()
-        };
         let repairs = Arc::clone(self);
         let stopped = cancel.clone();
         let runtime = tokio::runtime::Handle::current();
@@ -929,18 +942,44 @@ impl Repairs {
                 }
                 needed = needed.saturating_add(patch::Store::charge(patch)?);
             }
+            // Staging and cleanup share the lifecycle lock. Only inspect
+            // rollback catalogs when this write actually needs eviction.
+            let retained = if needed <= capacity && store.used_bytes()? > capacity - needed {
+                let saved = runtime.block_on(repairs.rollback_patches(&stopped)).map_err(|error| {
+                    unavailable(format!("repair store full. Eviction paused to protect retained repairs: {error}"))
+                })?;
+                // Resolve any uncertain publication before treating an absent row as unused.
+                runtime
+                    .block_on(stopped.run_until_cancelled(repairs.db.drain_repair_writes()))
+                    .ok_or(patch::Error::Cancelled)??;
+                saved
+            } else {
+                None
+            };
+            // A failed write or refused publication cannot undo an earlier live eviction.
+            // With a saved database, reclaim only files outside every catalog.
+            let eligible = |owner: Option<BlobId>| {
+                owner.is_none() || (retained.is_none() && owner != Some(nzb))
+            };
+            let full = || -> anyhow::Error {
+                unavailable(if retained.is_none() {
+                    "repaired articles exceed the repair store"
+                } else {
+                    "the repair store is full. A rollback copy is present, so only unused repairs can be removed"
+                }).into()
+            };
             match store.evict(
                 needed,
                 |id| {
-                    if retained {
+                    if retained.as_ref().is_some_and(|ids| ids.binary_search(&id).is_ok()) {
                         return Ok(false);
                     }
                     runtime
                         .block_on(repairs.db.patch_nzb(id))
-                        .map(|owner| owner != Some(nzb))
+                        .map(eligible)
                         .map_err(|_| patch::Error::Integrity("repair references cannot be read"))
                 },
-                |id| repairs.evict(&runtime, id, nzb, &stopped),
+                |id| repairs.evict(&runtime, id, eligible, &stopped),
                 || stopped.is_cancelled(),
             ) {
                 Err(patch::Error::Capacity) => return Err(full()),
@@ -965,13 +1004,12 @@ impl Repairs {
     }
 
     /// Blocking: drop one stored repair's reference. Admitted readers finish before the
-    /// reference goes, so none loses it mid-read; later readers miss. Repairs of `keep`
-    /// stay: the file being repaired may still need them.
+    /// reference goes. Recheck the owner against the same rule used to plan the batch.
     fn evict(
         &self,
         runtime: &tokio::runtime::Handle,
         id: PatchId,
-        keep: BlobId,
+        eligible: impl Fn(Option<BlobId>) -> bool,
         cancel: &CancellationToken,
     ) -> Result<Option<OwnedSemaphorePermit>, patch::Error> {
         runtime.block_on(async {
@@ -980,7 +1018,7 @@ impl Repairs {
                 .patch_nzb(id)
                 .await
                 .map_err(|_| patch::Error::Integrity("repair references cannot be read"))?;
-            if owner == Some(keep) {
+            if !eligible(owner) {
                 return Ok(None);
             }
             let readers = tokio::select! {
@@ -993,6 +1031,9 @@ impl Repairs {
             // A cancelled attempt writes nothing, so it must not drop a repair for room.
             if cancel.is_cancelled() {
                 return Err(patch::Error::Cancelled);
+            }
+            if owner.is_none() {
+                return Ok(Some(readers));
             }
             let items = self
                 .db
