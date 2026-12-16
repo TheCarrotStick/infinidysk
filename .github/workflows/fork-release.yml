@@ -1,0 +1,58 @@
+name: Fork Release
+
+# The fork's own release path, following the gha-ci policy: builds run on tag
+# pushes only, never on branch pushes. The weekly automation merges upstream
+# and, when the head moved, tags `tcs-v<YYYYMMDD>` on the fork; that tag
+# triggers this build. `workflow_dispatch` is the fallback when a tag push
+# does not fire (the fork's Actions provisioning is not fully proven) and the
+# manual rebuild path.
+#
+# The image goes to the fork's own ghcr. Upstream's registry
+# (ghcr.io/infinidysk/infinidysk-next) is not reachable with the fork's
+# GITHUB_TOKEN, so the inherited release.yml/edge.yml cannot publish here;
+# they stay untouched to keep upstream merges friction-free.
+#
+# One platform only: the live deployment target is Pistachio (x64). No
+# matrix where one target suffices (gha-ci). The `tcs-v*` namespace never
+# collides with upstream's `v*` tags, so upstream mirrors stay clean.
+
+on:
+  push:
+    tags: ['tcs-v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+# Weekly cadence: one tag per automation run. Never cancel a build in
+# progress; serialize instead.
+concurrency:
+  group: fork-release
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/the-carrot-stick/infinidysk
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:latest
+            ${{ env.IMAGE }}:${{ github.ref_name }}
+          cache-from: type=gha,scope=fork-release-amd64
+          cache-to: type=gha,scope=fork-release-amd64,mode=max
