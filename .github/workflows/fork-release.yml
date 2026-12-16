@@ -32,7 +32,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  IMAGE: ghcr.io/the-carrot-stick/infinidysk
+  IMAGE: ghcr.io/thecarrotstick/infinidysk
 
 jobs:
   image:
