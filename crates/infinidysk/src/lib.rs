@@ -21,6 +21,7 @@ mod listener;
 pub mod logs;
 mod maintenance;
 pub mod metrics;
+pub mod notifications;
 mod oidc;
 mod pins;
 mod probe;

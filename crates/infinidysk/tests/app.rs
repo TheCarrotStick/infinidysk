@@ -200,6 +200,200 @@ async fn serves_the_api_browser_only_when_switched_on() {
 }
 
 #[tokio::test]
+async fn unknown_admin_api_paths_answer_json_404_instead_of_a_webdav_challenge() {
+    use reqwest::{Method, StatusCode, header};
+
+    let (addr, cancel, server, _) = start().await;
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let propfind = Method::from_bytes(b"PROPFIND").unwrap();
+    // admin:pw
+    let webdav_basic = "Basic YWRtaW46cHc=";
+
+    // Authenticated callers get JSON 404 (no Basic challenge) for every unmatched `/api/v1` path.
+    for (method, path) in [
+        (Method::GET, "/api/v1/does-not-exist"),
+        (Method::POST, "/api/v1/does-not-exist"),
+        (propfind.clone(), "/api/v1/does-not-exist"),
+        (Method::GET, "/api/v1"),
+        (Method::GET, "/api/v1/"),
+        (Method::GET, "/api/v1/files/123/does-not-exist"),
+    ] {
+        let res = http
+            .request(method.clone(), format!("{base}{path}"))
+            .header("X-Api-Key", "adminkey")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND, "{method} {path}");
+        assert!(
+            !res.headers().contains_key(header::WWW_AUTHENTICATE),
+            "{method} {path}: {:?}",
+            res.headers()
+        );
+        assert!(
+            res.headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.starts_with("application/json")),
+            "{method} {path}: {:?}",
+            res.headers()
+        );
+        let body: Value = res.json().await.unwrap();
+        assert_eq!(body, json!({ "error": "not found" }), "{method} {path}");
+    }
+
+    let head = http
+        .head(format!("{base}/api/v1/does-not-exist"))
+        .header("X-Api-Key", "adminkey")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(head.status(), StatusCode::NOT_FOUND);
+    assert!(!head.headers().contains_key(header::WWW_AUTHENTICATE));
+    assert!(head.bytes().await.unwrap().is_empty());
+
+    // Send valid WebDAV Basic credentials alongside the admin key so the old WebDAV fallback
+    // would have answered `200 OK` with `DAV: 1` instead of stopping at its Basic challenge.
+    let options = http
+        .request(Method::OPTIONS, format!("{base}/api/v1/does-not-exist"))
+        .header("X-Api-Key", "adminkey")
+        .header(header::AUTHORIZATION, webdav_basic)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(options.status(), StatusCode::NOT_FOUND);
+    assert!(!options.headers().contains_key(header::WWW_AUTHENTICATE));
+    assert!(!options.headers().contains_key("dav"));
+    assert_eq!(
+        options.json::<Value>().await.unwrap(),
+        json!({ "error": "not found" })
+    );
+
+    // Bearer tokens and session cookies behave like X-Api-Key.
+    let bearer = http
+        .get(format!("{base}/api/v1/does-not-exist"))
+        .header(header::AUTHORIZATION, "Bearer adminkey")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bearer.status(), StatusCode::NOT_FOUND);
+    assert!(!bearer.headers().contains_key(header::WWW_AUTHENTICATE));
+    assert_eq!(
+        bearer.json::<Value>().await.unwrap(),
+        json!({ "error": "not found" })
+    );
+
+    let setup = http
+        .post(format!("{base}/api/v1/auth/setup"))
+        .json(&json!({"username": "admin", "password": "password1"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(setup.status(), StatusCode::NO_CONTENT);
+    let session = setup
+        .headers()
+        .get(header::SET_COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .expect("setup sets a session cookie")
+        .to_owned();
+    let cookie = http
+        .get(format!("{base}/api/v1/does-not-exist"))
+        .header(header::COOKIE, session)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cookie.status(), StatusCode::NOT_FOUND);
+    assert!(!cookie.headers().contains_key(header::WWW_AUTHENTICATE));
+    assert_eq!(
+        cookie.json::<Value>().await.unwrap(),
+        json!({ "error": "not found" })
+    );
+
+    // Without admin credentials (including with WebDAV Basic credentials), answer JSON 401.
+    for auth_header in [None, Some(webdav_basic)] {
+        for (method, path) in [
+            (Method::GET, "/api/v1/does-not-exist"),
+            (Method::POST, "/api/v1/does-not-exist"),
+            (Method::GET, "/api/v1"),
+            (Method::GET, "/api/v1/"),
+        ] {
+            let mut req = http.request(method.clone(), format!("{base}{path}"));
+            if let Some(value) = auth_header {
+                req = req.header(header::AUTHORIZATION, value);
+            }
+            let res = req.send().await.unwrap();
+            assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "{method} {path}");
+            assert!(
+                !res.headers().contains_key(header::WWW_AUTHENTICATE),
+                "{method} {path}: {:?}",
+                res.headers()
+            );
+            assert!(
+                res.headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|v| v.starts_with("application/json")),
+                "{method} {path}: {:?}",
+                res.headers()
+            );
+            let body: Value = res.json().await.unwrap();
+            assert_eq!(body, json!({ "error": "not signed in" }), "{method} {path}");
+        }
+    }
+
+    // Existing admin routes, public auth routes, and WebDAV outside `/api/v1` keep working.
+    let wrong_method = http
+        .delete(format!("{base}/api/v1/status"))
+        .header("X-Api-Key", "adminkey")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong_method.status(), StatusCode::METHOD_NOT_ALLOWED);
+    let allow = wrong_method
+        .headers()
+        .get(header::ALLOW)
+        .and_then(|v| v.to_str().ok())
+        .expect("405 carries an Allow header")
+        .to_ascii_lowercase();
+    assert!(allow.contains("get") && allow.contains("head"), "{allow}");
+
+    let public_auth = http
+        .get(format!("{base}/api/v1/auth"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(public_auth.status(), StatusCode::OK);
+
+    let dav_root = http
+        .request(propfind, format!("{base}/"))
+        .header("Depth", "0")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dav_root.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        dav_root
+            .headers()
+            .get(header::WWW_AUTHENTICATE)
+            .and_then(|v| v.to_str().ok()),
+        Some("Basic realm=\"infinidysk\"")
+    );
+
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(10), server)
+        .await
+        .expect("server stopped in time")
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
 async fn a_refused_postgres_login_stops_startup_without_the_password() {
     // Short, and in none of the fixed texts.
     const SHORT: &str = "qz7";
@@ -1106,6 +1300,180 @@ async fn healthz_answers_without_sign_in_and_the_probe_reads_it() {
     assert!(infinidysk::healthcheck::probe(addr).await.is_err());
 }
 
+#[tokio::test]
+async fn notification_tests_respect_environment_locked_destinations() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/hook", listener.local_addr().unwrap());
+    let destinations = json!([{
+        "id": uuid::Uuid::new_v4(), "name": "managed", "enabled": false,
+        "events": [], "allow_private": true,
+        "service": {"kind": "webhook", "url": url, "secret": uuid::Uuid::new_v4().to_string()}
+    }]);
+    let (addr, cancel, server, _) = start_with(
+        None,
+        [
+            ("INFINIDYSK__UPDATE__CHECK", "false".into()),
+            (
+                "INFINIDYSK__NOTIFICATION_DESTINATIONS",
+                destinations.to_string(),
+            ),
+        ],
+    )
+    .await;
+    let (_, raw) = send(addr, &admin_request("GET", "/api/v1/settings", "")).await;
+    let view: Value = serde_json::from_str(&raw).unwrap();
+    let mut draft = json!({"revision":view["revision"],"destination":view["settings"]["notification_destinations"][0]});
+    let test = async |draft: &Value| {
+        send(
+            addr,
+            &admin_request("POST", "/api/v1/notifications/test", &draft.to_string()),
+        )
+        .await
+    };
+    assert_eq!(draft["destination"]["service"]["secret"], "********");
+    draft["destination"]["allow_private"] = json!(false);
+    assert_eq!(test(&draft).await.0, "HTTP/1.1 400 Bad Request");
+    draft["destination"]["allow_private"] = json!(true);
+    draft["destination"]["service"]["secret"] = json!("");
+    assert_eq!(test(&draft).await.0, "HTTP/1.1 400 Bad Request");
+    draft["destination"]["service"]["secret"] = json!("********");
+    let hook = axum::Router::new().route(
+        "/hook",
+        axum::routing::post(|| async { axum::http::StatusCode::NO_CONTENT }),
+    );
+    let receiver = tokio::spawn(async move { axum::serve(listener, hook).await });
+    let (code, result) = test(&draft).await;
+    assert_eq!(code, "HTTP/1.1 200 OK");
+    assert_eq!(serde_json::from_str::<Value>(&result).unwrap()["ok"], true);
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(10), server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    receiver.abort();
+}
+
+/// Exercise the same settings, test and status requests as the notification editor.
+#[tokio::test]
+async fn notification_test_restores_a_saved_signature_only_for_the_original_receiver() {
+    use axum::http::{HeaderMap, StatusCode};
+    use infinidysk::notifications::adapters::sign;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/hook", listener.local_addr().unwrap());
+    let received = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&received);
+    let key = uuid::Uuid::new_v4().to_string();
+    let receiver_key = key.clone();
+    let hook = axum::Router::new().route(
+        "/hook",
+        axum::routing::post(move |headers: HeaderMap, body: String| async move {
+            count.fetch_add(1, Ordering::Relaxed);
+            let event: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(event["event"], "notification.test");
+            assert_eq!(event["version"], 1);
+            assert_eq!(event["id"], headers["x-notification-id"].to_str().unwrap());
+            let stamp = headers["x-notification-timestamp"].to_str().unwrap();
+            assert_eq!(event["timestamp"], stamp);
+            let signature = sign(&receiver_key, stamp, body.as_bytes());
+            assert_eq!(
+                headers["x-notification-signature"],
+                format!("sha256={signature}")
+            );
+            StatusCode::NO_CONTENT
+        }),
+    );
+    let receiver = tokio::spawn(async move { axum::serve(listener, hook).await });
+    let (addr, cancel, server, database_url) =
+        start_with(None, [("INFINIDYSK__UPDATE__CHECK", "false".into())]).await;
+    let stored = async || -> Value {
+        let db = infinidysk_db::Db::connect(&database_url).await.unwrap();
+        let config = db.config().await.unwrap();
+        db.close().await;
+        config
+            .into_iter()
+            .find(|(k, _)| k == "notification_destinations")
+            .map_or(Value::Null, |(_, v)| serde_json::from_str(&v).unwrap())
+    };
+    let call = async |method: &str, path: &str, data: &Value, expected: &str| -> Value {
+        let request = admin_request(method, path, &data.to_string());
+        let (status, raw) = tokio::time::timeout(Duration::from_secs(15), send(addr, &request))
+            .await
+            .unwrap();
+        assert_eq!(status, expected, "{raw}");
+        assert!(!raw.contains(&key));
+        assert!(!raw.contains(&url));
+        serde_json::from_str(&raw).unwrap()
+    };
+    let ok = "HTTP/1.1 200 OK";
+    let settings = "/api/v1/settings";
+    let test = "/api/v1/notifications/test";
+    let view = call("GET", settings, &Value::Null, ok).await;
+    let patch = json!({"revision": view["revision"], "changes": {"notification_destinations": [{
+        "id": uuid::Uuid::new_v4(), "name": "loopback", "enabled": true,
+        "events": ["queue.import.failed"], "allow_private": true,
+        "service": {"kind": "webhook", "url": url, "secret": key}
+    }]}});
+    let saved = call("PATCH", settings, &patch, ok).await;
+    let d = &saved["settings"]["notification_destinations"][0];
+    assert_eq!(d["service"]["secret"], "********");
+    assert_eq!(d["service"]["url"], "********");
+    let mut draft = json!({"revision": view["revision"], "destination": d});
+    call("POST", test, &draft, "HTTP/1.1 409 Conflict").await;
+    draft["revision"] = saved["revision"].clone();
+    draft["destination"]["service"]["url"] = json!(format!("{url}/other"));
+    call("POST", test, &draft, "HTTP/1.1 400 Bad Request").await;
+    draft["destination"] = d.clone();
+    draft["destination"]["enabled"] = json!(false);
+    assert_eq!(call("POST", test, &draft, ok).await["ok"], true);
+    assert_eq!(received.load(Ordering::Relaxed), 1);
+    let report = call("GET", "/api/v1/notifications", &Value::Null, ok).await;
+    assert_eq!(report["revision"], saved["revision"]);
+    assert_eq!(report["destinations"][0]["id"], d["id"]);
+    assert!(report["destinations"][0]["last_attempt_ms"].is_null());
+
+    // A full PUT of a document saved before notifications existed keeps them, with
+    // their stored secrets.
+    let before = stored().await;
+    assert_eq!(before[0]["service"]["secret"], key);
+    let mut old = call("GET", settings, &Value::Null, ok).await["settings"].clone();
+    old.as_object_mut()
+        .unwrap()
+        .remove("notification_destinations");
+    let kept = call("PUT", settings, &old, ok).await;
+    assert_eq!(
+        kept["settings"]["notification_destinations"][0]["id"],
+        d["id"]
+    );
+    assert_eq!(stored().await, before);
+
+    // Moving the webhook is safe when the editor explicitly clears the signing key.
+    let mut moved = d.clone();
+    moved["service"]["url"] = json!(format!("{url}/other"));
+    moved["service"]["secret"] = json!("");
+    let patch =
+        json!({"revision": kept["revision"], "changes": {"notification_destinations": [moved]}});
+    let updated = call("PATCH", settings, &patch, ok).await;
+    assert_eq!(stored().await[0]["service"], moved["service"]);
+    let current = call("GET", "/api/v1/notifications", &Value::Null, ok).await;
+    assert_eq!(current["destinations"][0]["id"], d["id"]);
+    assert_ne!(current["revision"], report["revision"]);
+    assert_eq!(current["revision"], updated["revision"]);
+
+    // An explicit empty list still removes them.
+    old["notification_destinations"] = json!([]);
+    let cleared = call("PUT", settings, &old, ok).await;
+    assert_eq!(cleared["settings"]["notification_destinations"], json!([]));
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(10), server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    receiver.abort();
+}
+
 /// A conditional partial write changes only what it names, keeps the secrets of list
 /// entries that stay, and refuses to land on settings it did not read.
 #[tokio::test]
@@ -1315,6 +1683,206 @@ async fn settings_patch_preserves_omissions_and_rejects_stale_writes() {
     assert_eq!(body["settings"]["queue"]["concurrency"], 2);
     assert_eq!(body["settings"]["providers"], json!([]));
 
+    cancel.cancel();
+    server.await.unwrap().unwrap();
+}
+
+/// The pipeline auto-tune is retired: a request from an old client finds no route, so it
+/// cannot start a sweep or save a depth. Neither can the old bodyless start or the old
+/// stop of every test. A restart keeps a saved depth.
+#[tokio::test]
+async fn an_old_auto_tune_request_changes_no_saved_depth() {
+    const P1: &str = "0190f6c4-0000-7000-8000-0000000000f1";
+    let path = std::env::temp_dir().join(format!("infinidysk-app-{}.sqlite", ItemId::new()));
+    let (addr, cancel, server, _) = launch_at(path.clone(), None, [], false).await;
+    let get = async |addr| -> Value {
+        let (code, body) = send(addr, &admin_request("GET", "/api/v1/settings", "")).await;
+        assert_eq!(code, "HTTP/1.1 200 OK", "{body}");
+        serde_json::from_str(&body).unwrap()
+    };
+    let first = get(addr).await;
+    // Enabled, so the old tuner would have picked it. Port 1 refuses on loopback.
+    let provider = json!({"id": P1, "name": "p1", "hostname": "127.0.0.1", "port": 1,
+        "enabled": true, "pipeline_depth": 7});
+    let body = json!({"revision": first["revision"], "changes": {"providers": [provider]}});
+    let (code, body) = send(
+        addr,
+        &admin_request("PATCH", "/api/v1/settings", &body.to_string()),
+    )
+    .await;
+    assert_eq!(code, "HTTP/1.1 200 OK", "{body}");
+    let saved = get(addr).await;
+    assert_eq!(saved["settings"]["providers"][0]["pipeline_depth"], 7);
+
+    // No admin route matches, so it falls through like any unknown path; nothing starts.
+    let tune = admin_request("POST", "/api/v1/providers/tune-pipeline", "");
+    let code = status(addr, &tune).await;
+    assert!(code.contains(" 4"), "{code}");
+    let (code, body) = send(addr, &admin_request("GET", "/api/v1/provider-tests", "")).await;
+    assert_eq!(code, "HTTP/1.1 200 OK");
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["job"],
+        Value::Null
+    );
+    let start = admin_request("POST", &format!("/api/v1/providers/{P1}/speed-test"), "");
+    assert_eq!(status(addr, &start).await, "HTTP/1.1 400 Bad Request");
+    let stop = admin_request("DELETE", "/api/v1/provider-tests", "");
+    assert_eq!(status(addr, &stop).await, "HTTP/1.1 405 Method Not Allowed");
+    let spec = "GET /api/v1/openapi.json HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+    let spec: Value = serde_json::from_str(&send(addr, spec).await.1).unwrap();
+    assert!(spec["paths"]["/api/v1/providers/{id}/speed-test"]["post"]["requestBody"].is_object());
+    assert!(spec["paths"]["/api/v1/provider-tests/{id}"]["delete"].is_object());
+    assert!(spec["paths"]["/api/v1/provider-tests"]["delete"].is_null());
+    assert!(spec["paths"]["/api/v1/providers/tune-pipeline"].is_null());
+    assert_eq!(get(addr).await["revision"], saved["revision"]);
+    cancel.cancel();
+    server.await.unwrap().unwrap();
+
+    let (addr, cancel, server, _) = launch_at(path, None, [], false).await;
+    let restarted = get(addr).await;
+    assert_eq!(restarted["settings"]["providers"][0]["pipeline_depth"], 7);
+    cancel.cancel();
+    server.await.unwrap().unwrap();
+}
+
+/// The test status previews every saved provider at the current settings revision, with
+/// block consent and the tightest quota of entries that likely share an account. It
+/// dials nothing: the providers point at a port that refuses.
+#[tokio::test]
+async fn provider_test_previews_follow_the_settings_and_sibling_accounts() {
+    const TARGET: &str = "0190f6c4-0000-7000-8000-0000000000f1";
+    const BLOCK: &str = "0190f6c4-0000-7000-8000-0000000000f2";
+    const OTHER: &str = "0190f6c4-0000-7000-8000-0000000000f3";
+    let (addr, cancel, server, _) = start().await;
+    let (_, body) = send(addr, &admin_request("GET", "/api/v1/settings", "")).await;
+    let first: Value = serde_json::from_str(&body).unwrap();
+    let entry = |id, username, quota: Value, enabled| {
+        json!({"id": id, "name": id, "hostname": "127.0.0.1", "port": 1, "username": username,
+            "password": "secret-password", "quota": quota, "enabled": enabled})
+    };
+    let changes = json!({
+        "providers": [
+            entry(TARGET, "user", json!({"gb": 100, "period": "monthly"}), true),
+            // Disabled, and still a sibling: same username and hostname.
+            entry(BLOCK, "user", json!({"gb": 5, "period": "block"}), false),
+            entry(OTHER, "other", Value::Null, true),
+        ],
+        "network": {"download_limit_mb_per_s": 50},
+    });
+    let body = json!({"revision": first["revision"], "changes": changes});
+    let (code, body) = send(
+        addr,
+        &admin_request("PATCH", "/api/v1/settings", &body.to_string()),
+    )
+    .await;
+    assert_eq!(code, "HTTP/1.1 200 OK", "{body}");
+    let revision = serde_json::from_str::<Value>(&body).unwrap()["revision"].clone();
+
+    let (code, body) = send(addr, &admin_request("GET", "/api/v1/provider-tests", "")).await;
+    assert_eq!(code, "HTTP/1.1 200 OK");
+    assert!(!body.contains("secret-password"));
+    let previews = &serde_json::from_str::<Value>(&body).unwrap()["previews"];
+    // The default 10 connections at depth 4: an enabled entry keeps 2 for playback and
+    // tests 8, a disabled one tests all 10. The floor is (depth + 1) bodies of 1 MB per
+    // tested connection plus a QUIT reserve of 327,680 bytes each.
+    let preview = |block: bool, remaining: Value, tested: u64| {
+        json!({"revision": revision, "route": "direct", "block_consent_required": block,
+            "tested_connections": tested, "depth": 4,
+            "in_flight_bytes": tested * (5 * 1_000_000 + 327_680),
+            "remaining_quota_bytes": remaining, "estimate_bytes": null, "limit_mb_per_s": 50})
+    };
+    assert_eq!(previews[TARGET], preview(true, json!(5_000_000_000_u64), 8));
+    assert_eq!(previews[BLOCK], preview(true, json!(5_000_000_000_u64), 10));
+    assert_eq!(previews[OTHER], preview(false, Value::Null, 8));
+    cancel.cancel();
+    server.await.unwrap().unwrap();
+}
+
+/// A speed test start is checked against the settings before any network work: a
+/// missing or invalid body, a stale revision, missing block consent and a used-up quota
+/// are refused, and nothing starts. So is a stop of a job that does not exist.
+#[tokio::test]
+async fn speed_test_starts_are_refused_before_any_network_work() {
+    const TARGET: &str = "0190f6c4-0000-7000-8000-0000000000f1";
+    const BLOCK: &str = "0190f6c4-0000-7000-8000-0000000000f2";
+    let (addr, cancel, server, _) = start().await;
+    let (_, body) = send(addr, &admin_request("GET", "/api/v1/settings", "")).await;
+    let first: Value = serde_json::from_str(&body).unwrap();
+    // Port 1 refuses on loopback: a dial would fail the job, not the request.
+    let entry = |id, quota: Value| {
+        json!({"id": id, "name": id, "hostname": "127.0.0.1", "port": 1, "username": "user",
+            "quota": quota, "enabled": true})
+    };
+    let changes = json!({"providers": [
+        entry(TARGET, json!({"gb": 1, "period": "monthly"})),
+        entry(BLOCK, json!({"gb": 5, "period": "block"})),
+    ]});
+    let body = json!({"revision": first["revision"], "changes": changes});
+    let (code, body) = send(
+        addr,
+        &admin_request("PATCH", "/api/v1/settings", &body.to_string()),
+    )
+    .await;
+    assert_eq!(code, "HTTP/1.1 200 OK", "{body}");
+    let revision = serde_json::from_str::<Value>(&body).unwrap()["revision"].clone();
+    let path = format!("/api/v1/providers/{TARGET}/speed-test");
+    let post = async |body: Value| {
+        let (code, body) = send(addr, &admin_request("POST", &path, &body.to_string())).await;
+        (
+            code,
+            serde_json::from_str::<Value>(&body).unwrap_or(Value::Null),
+        )
+    };
+    let refused = [
+        (json!({"revision": revision}), "HTTP/1.1 400 Bad Request"),
+        (
+            json!({"budget_bytes": 0, "revision": revision}),
+            "HTTP/1.1 400 Bad Request",
+        ),
+        (
+            json!({"budget_bytes": 1_000_000, "revision": "0190f6c4-0000-7000-8000-000000000000"}),
+            "HTTP/1.1 409 Conflict",
+        ),
+        // The sibling's block quota needs consent.
+        (
+            json!({"budget_bytes": 1_000_000, "revision": revision}),
+            "HTTP/1.1 400 Bad Request",
+        ),
+    ];
+    for (body, code) in refused {
+        assert_eq!(post(body.clone()).await.0, code, "{body}");
+    }
+    let unknown = admin_request(
+        "POST",
+        "/api/v1/providers/0190f6c4-0000-7000-8000-0000000000f9/speed-test",
+        &json!({"budget_bytes": 1, "revision": revision}).to_string(),
+    );
+    assert_eq!(status(addr, &unknown).await, "HTTP/1.1 404 Not Found");
+
+    // The target's quota is used up.
+    let reset = admin_request(
+        "POST",
+        &format!("/api/v1/providers/{TARGET}/usage/reset"),
+        &json!({"used_bytes": 1_000_000_000_u64}).to_string(),
+    );
+    assert_eq!(status(addr, &reset).await, "HTTP/1.1 200 OK");
+    let (code, body) = post(json!({"budget_bytes": 1_000_000, "revision": revision,
+        "allow_block": true}))
+    .await;
+    assert_eq!(code, "HTTP/1.1 409 Conflict", "{body}");
+    assert!(body["error"].as_str().unwrap().contains("quota"), "{body}");
+
+    let (_, body) = send(addr, &admin_request("GET", "/api/v1/provider-tests", "")).await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["job"],
+        Value::Null
+    );
+    let stop = admin_request(
+        "DELETE",
+        "/api/v1/provider-tests/0190f6c4-0000-7000-8000-0000000000f9",
+        "",
+    );
+    assert_eq!(status(addr, &stop).await, "HTTP/1.1 404 Not Found");
     cancel.cancel();
     server.await.unwrap().unwrap();
 }
@@ -3555,14 +4123,20 @@ async fn graceful_restart_during_webdav_playback_keeps_unread_observation_window
         got += n;
     }
     assert!(initial.starts_with(b"HTTP/1.1 200 OK\r\n"));
-    let active_task = tokio::spawn(async move {
-        let mut total = got;
-        let mut buf = [0_u8; 16 * 1024];
-        loop {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            match active.read(&mut buf).await {
-                Ok(0) | Err(_) => return total,
-                Ok(n) => total += n,
+    let draining = Arc::new(AtomicBool::new(false));
+    let active_task = tokio::spawn({
+        let draining = Arc::clone(&draining);
+        async move {
+            let mut total = got;
+            let mut buf = [0_u8; 16 * 1024];
+            loop {
+                if !draining.load(Ordering::Acquire) {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                match active.read(&mut buf).await {
+                    Ok(0) | Err(_) => return total,
+                    Ok(n) => total += n,
+                }
             }
         }
     });
@@ -3615,6 +4189,9 @@ async fn graceful_restart_during_webdav_playback_keeps_unread_observation_window
         .unwrap();
     assert_eq!(exit, Exit::Restart);
 
+    // Drain bytes already buffered in the kernel loopback socket without the 50 ms trickle
+    // sleep; we still assert EOF arrives and the stream was cut short before all 8 MiB.
+    draining.store(true, Ordering::Release);
     let active_bytes = tokio::time::timeout(Duration::from_secs(5), active_task)
         .await
         .expect("active playback connection ended")
@@ -4024,4 +4601,149 @@ async fn cache_pin_serves_offline_after_restart_and_releases_only_the_last_sourc
     cancel.cancel();
     server.await.unwrap().unwrap();
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn saving_provider_settings_during_a_read_does_not_exceed_its_connection_limit() {
+    use infinidysk_core::{BlobId, FileMeta, NzbFile, Segment, Segments, blob};
+    use infinidysk_testkit::{Corpus, LoopbackServer};
+
+    const PART_SIZE: usize = 16 * 1024;
+    let corpus = Corpus::generate(1025, 3, PART_SIZE);
+    let provider = LoopbackServer::start_limited(corpus.articles.clone(), 2)
+        .await
+        .unwrap();
+    let (a0, r0) = provider.hold_article(&corpus.articles[0].message_id);
+    let (a1, r1) = provider.hold_article(&corpus.articles[1].message_id);
+
+    let (addr, cancel, server, url) = start().await;
+    let (code, body) = tokio::time::timeout(
+        Duration::from_secs(5),
+        send(addr, &admin_request("GET", "/api/v1/settings", "")),
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, "HTTP/1.1 200 OK", "{body}");
+    let opened: Value = serde_json::from_str(&body).unwrap();
+    let provider_id = "0190f6c4-0000-7000-8000-0000000000a1";
+    let patch_provider = |revision: &Value, max_connections: u16| {
+        let changes = json!({
+            "providers": [{
+                "id": provider_id,
+                "name": "limited",
+                "hostname": "127.0.0.1",
+                "port": provider.addr().port(),
+                "tls": false,
+                "max_connections": max_connections,
+                "pipeline_depth": 1,
+                "priority": 0,
+                "enabled": true,
+            }]
+        });
+        admin_request(
+            "PATCH",
+            "/api/v1/settings",
+            &json!({"revision": revision, "changes": changes}).to_string(),
+        )
+    };
+    let (code, body) = tokio::time::timeout(
+        Duration::from_secs(5),
+        send(addr, &patch_provider(&opened["revision"], 2)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, "HTTP/1.1 200 OK", "{body}");
+    let saved: Value = serde_json::from_str(&body).unwrap();
+
+    // Seed a 3-segment file served over WebDAV.
+    let db = infinidysk_db::Db::connect(&url).await.unwrap();
+    let parent = db.item(ItemId::CONTENT).await.unwrap().unwrap();
+    let mut item = Item::child(&parent, "read.bin", ItemKind::NzbFile).unwrap();
+    let blob_id = BlobId::new();
+    let meta = FileMeta::Nzb(NzbFile {
+        segments: Segments {
+            items: corpus
+                .articles
+                .iter()
+                .map(|a| Segment {
+                    id: a.message_id.clone(),
+                    size: u32::try_from(PART_SIZE).unwrap(),
+                    fallbacks: Vec::new(),
+                })
+                .collect(),
+            sizes_trusted: true,
+            ..Segments::default()
+        },
+        proof: None,
+    });
+    item.meta_blob = Some(blob_id);
+    item.size = Some(corpus.data.len() as u64);
+    db.insert(&[item], &[(blob_id, &blob::encode_meta(&meta).unwrap())])
+        .await
+        .unwrap();
+
+    let read_req = "GET /content/read.bin HTTP/1.1\r\nHost: x\r\nAuthorization: Basic YWRtaW46cHc=\r\nConnection: close\r\n\r\n";
+    let read_task = tokio::spawn(async move { exchange(addr, read_req).await });
+    tokio::time::timeout(Duration::from_secs(5), a0)
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), a1)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(provider.open_connections(), 2);
+
+    // Lower max_connections from 2 to 1 while both connections are busy; Live::apply
+    // retires the old pool and spawns warm(), which must not open a 3rd connection.
+    let (code, body) = tokio::time::timeout(
+        Duration::from_secs(5),
+        send(addr, &patch_provider(&saved["revision"], 1)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, "HTTP/1.1 200 OK", "{body}");
+
+    // Keep article 0 held so the old snapshot stays pinned if Live::apply used `replace`.
+    // Releasing article 1 must immediately QUIT that retired socket (leaving 1 open)
+    // without the lowered new pool (cap 1) opening a replacement beside article 0.
+    r1.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while provider.quit_commands() < 1 || provider.open_connections() != 1 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("retired socket for article 1 closed with QUIT while article 0 stayed held");
+    assert_eq!(provider.peak_connections(), 2);
+
+    r0.send(()).unwrap();
+    let (head, bytes) = tokio::time::timeout(Duration::from_secs(5), read_task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(head.starts_with("http/1.1 200 ok"), "{head}");
+    assert_eq!(bytes, corpus.data);
+    assert_eq!(provider.peak_connections(), 2);
+
+    let (code, status_body) = tokio::time::timeout(
+        Duration::from_secs(5),
+        send(addr, &admin_request("GET", "/api/v1/providers/status", "")),
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, "HTTP/1.1 200 OK", "{status_body}");
+    let providers: Value = serde_json::from_str(&status_body).unwrap();
+    let stats = &providers[0];
+    assert_eq!(stats["id"], provider_id, "{providers}");
+    assert_eq!(stats["state"], "connected", "{providers}");
+    assert_eq!(stats["error"], Value::Null, "{providers}");
+    assert_eq!(stats["retry_in_ms"], Value::Null, "{providers}");
+
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
 }

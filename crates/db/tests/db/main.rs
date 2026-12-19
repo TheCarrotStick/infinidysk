@@ -1,14 +1,14 @@
 use fold::{unicode_names, unicode_names_match};
 use health::{
     files_that_need_action, first_checks, guarded_writes_for_files_that_need_action,
-    user_requests_for_files_that_need_action,
+    health_steps_name_the_state_they_replace, user_requests_for_files_that_need_action,
 };
 use history::history_ids;
 use infinidysk_core::{BlobId, ItemId, ItemKind, JobId};
 use infinidysk_db::{
     ArrOwner, Db, Error, FileQuery, FileSort, Handoff, HealthCheck, HealthResult, HealthState,
     HealthStatus, HistoryEntry, HistoryQuery, Item, JobStatus, MediaProbe, OwnedFile, QueueEntry,
-    Recheck, Repair, SubtreeStats, UnownedDelete,
+    Recheck, Rejection, Repair, SubtreeStats, UnownedDelete,
 };
 use items::listing_changes_follow_committed_writes;
 use maintenance::{adoption_during_cleanup_keeps_the_item, unlinked, unread_jobs};
@@ -372,8 +372,35 @@ async fn exercise(db: &Db) {
         .await
         .expect("reject");
     media_probes(db, &other, &file).await;
-    assert!(db.is_rejected("rel", &[], 10).await.expect("query"));
-    assert!(db.is_rejected("other", &["c@d"], 10).await.expect("query"));
+    assert_eq!(
+        db.rejection("rel", &[], 10).await.expect("query"),
+        Rejection::Name
+    );
+    assert_eq!(
+        db.rejection("other", &["c@d"], 10).await.expect("query"),
+        Rejection::Articles
+    );
+    assert_eq!(
+        db.rejection("rel", &["c@d"], 10).await.expect("query"),
+        Rejection::Articles,
+        "an article match wins over a name match"
+    );
+    assert_eq!(
+        db.rejection("other", &["x@y"], 10).await.expect("query"),
+        Rejection::None
+    );
+    // Past the first batch of compared ids, a late article match still counts.
+    let early: Vec<String> = (0..1200).map(|i| format!("early-{i}@x")).collect();
+    let mut late: Vec<&str> = early.iter().map(String::as_str).collect();
+    assert_eq!(
+        db.rejection("other", &late, 10).await.expect("query"),
+        Rejection::None
+    );
+    late.push("c@d");
+    assert_eq!(
+        db.rejection("other", &late, 10).await.expect("query"),
+        Rejection::Articles
+    );
     let listed = db.rejected_releases(10).await.expect("query");
     assert_eq!(
         listed
@@ -390,11 +417,15 @@ async fn exercise(db: &Db) {
     db.reject_release("rel", &["a@b", "e@f"], 10, 50)
         .await
         .expect("reject");
-    assert!(db.is_rejected("other", &["e@f"], 10).await.expect("query"));
+    assert_eq!(
+        db.rejection("other", &["e@f"], 10).await.expect("query"),
+        Rejection::Articles
+    );
     assert_eq!(db.rejected_releases(10).await.expect("query"), listed);
     assert_eq!(db.rejected_releases(50).await.expect("query"), []);
-    assert!(
-        !db.is_rejected("rel", &["a@b"], 50).await.expect("query"),
+    assert_eq!(
+        db.rejection("rel", &["a@b"], 50).await.expect("query"),
+        Rejection::None,
         "expired"
     );
     // Rejected again after it expired, the name is a new rejection: the ids of the
@@ -402,13 +433,20 @@ async fn exercise(db: &Db) {
     db.reject_release("rel", &["g@h"], 50, 90)
         .await
         .expect("reject");
-    assert!(db.is_rejected("other", &["g@h"], 60).await.expect("query"));
-    assert!(
-        !db.is_rejected("other", &["a@b"], 60).await.expect("query"),
+    assert_eq!(
+        db.rejection("other", &["g@h"], 60).await.expect("query"),
+        Rejection::Articles
+    );
+    assert_eq!(
+        db.rejection("other", &["a@b"], 60).await.expect("query"),
+        Rejection::None,
         "an expired id is not rejected again"
     );
     db.prune_rejected_releases(90).await.expect("prune");
-    assert!(!db.is_rejected("other", &["c@d"], 0).await.expect("query"));
+    assert_eq!(
+        db.rejection("other", &["c@d"], 0).await.expect("query"),
+        Rejection::None
+    );
     assert_eq!(
         db.subtree_stats(dir.id).await.expect("query"),
         SubtreeStats {
@@ -694,6 +732,24 @@ async fn exercise(db: &Db) {
     let (rows, total) = history_ids(db, at_cutoff).await;
     assert_eq!(total, 3);
     assert!(rows.contains(&stored_failure));
+    // Marking finished jobs as seen hides both completions and failures at or before the cutoff.
+    let seen = HistoryQuery {
+        finished_after: Some(history.created_at),
+        ..at_cutoff
+    };
+    assert_eq!(history_ids(db, seen).await, (vec![], 0));
+    let unseen = HistoryQuery {
+        finished_after: Some(history.created_at - 1),
+        ..at_cutoff
+    };
+    let (rows, total) = history_ids(db, unseen).await;
+    assert_eq!(total, 3);
+    assert!(rows.contains(&stored_failure));
+    let unseen_recent = HistoryQuery {
+        finished_after: Some(history.created_at - 1),
+        ..recent
+    };
+    assert_eq!(history_ids(db, unseen_recent).await, (both.clone(), 2));
     let at_cutoff_ids = HistoryQuery {
         ids: Some(&[stored_failure]),
         ..at_cutoff
@@ -1129,6 +1185,7 @@ async fn exercise(db: &Db) {
     files_that_need_action(db).await;
     guarded_writes_for_files_that_need_action(db).await;
     user_requests_for_files_that_need_action(db).await;
+    health_steps_name_the_state_they_replace(db).await;
     listing_changes_follow_committed_writes(db).await;
 }
 

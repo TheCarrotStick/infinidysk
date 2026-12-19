@@ -441,7 +441,26 @@ fn masked_copy(settings: &Settings) -> Settings {
     for value in [&mut proxy.host, &mut proxy.username] {
         mask(value);
     }
+    let bucket = &mut settings.par2_bucket;
+    for value in [&mut bucket.endpoint, &mut bucket.bucket, &mut bucket.prefix] {
+        mask(value);
+    }
     settings
+}
+
+/// The bucket keys and what names the bucket in logs: the endpoint host and the bucket.
+/// The prefix is masked in the settings only; the default would match the app's name.
+fn bucket_identifiers(bucket: &crate::config::Par2Bucket) -> [String; 4] {
+    let host = reqwest::Url::parse(&bucket.endpoint)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_owned))
+        .unwrap_or_default();
+    [
+        bucket.access_key_id.0.clone(),
+        bucket.secret_access_key.0.clone(),
+        host,
+        bucket.bucket.clone(),
+    ]
 }
 
 fn mask(value: &mut String) {
@@ -585,7 +604,7 @@ fn write(
             .extension()
             .is_some_and(|e| ["json", "jsonl", "ndjson"].iter().any(|j| e == *j));
         let body = if json {
-            redactor.redact_json(&body)
+            redactor.redact_json(&body, name == "settings.json")
         } else {
             redactor.redact(&body)
         };
@@ -706,11 +725,18 @@ impl Redactor {
         .chain(settings.providers.iter().map(|p| &p.password))
         .chain(settings.arr_instances.iter().map(|a| &a.api_key))
         .map(|s| s.0.clone())
+        .chain(
+            settings
+                .notification_destinations
+                .iter()
+                .flat_map(crate::config::NotificationDestination::secrets),
+        )
         .chain(settings.providers.iter().map(|p| p.username.clone()))
         .chain([
             settings.rclone_rc.user.clone(),
             settings.network.provider_proxy.username.clone(),
         ])
+        .chain(bucket_identifiers(&settings.par2_bucket))
         .filter(|s| s.chars().count() >= 4)
         .flat_map(|s| {
             // As it appears inside JSON strings too.
@@ -798,7 +824,7 @@ impl Redactor {
     /// to the end of a line stops at the end of the string, so the JSON stays valid. A
     /// quoted `X-Api-Key` key and value in the JSON itself are two strings, so they are
     /// matched in the encoded body first.
-    fn redact_json(&mut self, body: &str) -> String {
+    fn redact_json(&mut self, body: &str, settings: bool) -> String {
         let body = self.credentials(&*JSON_API_KEY, body.to_owned());
         let mut out = String::with_capacity(body.len());
         let mut last = 0;
@@ -810,6 +836,13 @@ impl Redactor {
                 out.push_str(&self.redact(literal.as_str()));
                 continue;
             };
+            let is_key = body[last..].trim_start().starts_with(':');
+            // Only settings.json has entirely schema-defined keys (including
+            // the outer settings and locked fields). Other files may use user data.
+            if settings && is_key {
+                out.push_str(literal.as_str());
+                continue;
+            }
             let redacted = self.redact(&text);
             if redacted == text {
                 out.push_str(literal.as_str());
@@ -888,6 +921,68 @@ mod tests {
     use crate::config::{MASK, Provider, RcloneRc, Secret};
 
     #[test]
+    fn notification_urls_and_tokens_are_removed_from_support_packs() {
+        let mut settings = Settings::default();
+        settings
+            .notification_destinations
+            .push(crate::config::NotificationDestination {
+                id: uuid::Uuid::new_v4(),
+                name: "phone".into(),
+                enabled: true,
+                allow_private: false,
+                events: Vec::new(),
+                service: crate::notifications::adapters::Destination::Webhook {
+                    url: "https://example.org/private-hook/signing-secret".into(),
+                    secret: "signing-secret".into(),
+                },
+            });
+        let safe = serde_json::to_string(&masked_copy(&settings)).unwrap();
+        assert!(!safe.contains("private-hook"));
+        assert!(!safe.contains("signing-secret"));
+        let mut redactor = Redactor::new(&settings);
+        assert_eq!(
+            redactor.redact("https://example.org/private-hook/signing-secret signing-secret"),
+            "[REDACTED] [REDACTED]"
+        );
+    }
+
+    #[test]
+    fn a_secret_equal_to_a_settings_field_name_keeps_the_key() {
+        let mut settings = Settings::default();
+        settings
+            .notification_destinations
+            .push(crate::config::NotificationDestination {
+                id: uuid::Uuid::new_v4(),
+                name: "phone".into(),
+                enabled: true,
+                allow_private: false,
+                events: Vec::new(),
+                service: crate::notifications::adapters::Destination::Ntfy {
+                    url: "https://ntfy.example.invalid".into(),
+                    topic: "locked".into(),
+                    token: "network".into(),
+                },
+            });
+        let body = serde_json::to_string_pretty(
+            &json!({ "settings": masked_copy(&settings), "locked": [] }),
+        )
+        .unwrap();
+        let mut r = Redactor::new(&settings);
+        let out = r.redact_json(&body, true);
+        assert!(out.contains("\"locked\": []"));
+        assert!(out.contains("\"network\": {"), "{out}");
+        assert_eq!(r.secrets_found, 0);
+        // Values and keys in other files are still masked.
+        assert_eq!(
+            r.redact_json(
+                r#"{"message":"topic network","network-x":1,"x":{"network":2}}"#,
+                false
+            ),
+            r#"{"message":"topic [REDACTED]","[REDACTED]-x":1,"x":{"[REDACTED]":2}}"#
+        );
+    }
+
+    #[test]
     fn redacts_secrets_credentials_and_public_addresses() {
         let mut settings = Settings::default();
         settings.providers.push(Provider {
@@ -922,6 +1017,38 @@ mod tests {
             r#"login [REDACTED] pw {"p":"[REDACTED]"} rc [REDACTED] [REDACTED] url http://[REDACTED]@h/x?apikey=[REDACTED]&a=1 https://h/api?t=search&api-key=[REDACTED]&Client_Secret=[REDACTED]&sig=[REDACTED] Bearer [REDACTED] from [IP-1] and [IP-1], 192.168.1.2, [IP-2], ::1 ua Chrome/120.0.0.0 at infinidysk::admin 12:03:04"#
         );
         assert_eq!((r.secrets_found, r.credentials_found), (4, 6));
+    }
+
+    #[test]
+    fn bucket_keys_endpoint_and_name_stay_out_of_support_packs() {
+        let settings = Settings {
+            par2_bucket: crate::config::Par2Bucket {
+                endpoint: "https://s3.storage.example.invalid".into(),
+                bucket: "private-repairs".into(),
+                prefix: "host-7/".into(),
+                access_key_id: Secret("AKIAEXAMPLEKEYID".into()),
+                secret_access_key: Secret("bucket/secret+key".into()),
+                ..crate::config::Par2Bucket::default()
+            },
+            ..Settings::default()
+        };
+        let safe = serde_json::to_string(&masked_copy(&settings)).unwrap();
+        for leak in [
+            "storage.example",
+            "private-repairs",
+            "host-7",
+            "AKIAEXAMPLE",
+            "secret+key",
+        ] {
+            assert!(!safe.contains(leak), "{leak} in {safe}");
+        }
+        let mut r = Redactor::new(&settings);
+        assert_eq!(
+            r.redact(
+                "PUT https://private-repairs.s3.storage.example.invalid/x Credential=AKIAEXAMPLEKEYID/ k=bucket/secret+key"
+            ),
+            "PUT https://[REDACTED].[REDACTED]/x Credential=[REDACTED]/ k=[REDACTED]"
+        );
     }
 
     /// An API key header value the config does not know is redacted whole, even when it

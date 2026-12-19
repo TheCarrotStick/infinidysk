@@ -442,6 +442,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/database/rollback/{revision}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Deletes the saved SQLite copy only if it still matches the operator's selection. */
+        delete: operations["delete_rollback"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/events": {
         parameters: {
             query?: never;
@@ -774,6 +791,109 @@ export interface paths {
         post?: never;
         /** Cancels one PAR2 job. */
         delete: operations["delete_par2_job"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/health/par2/bucket": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Current access and completed transfers. Reads no objects or credentials. */
+        get: operations["get_bucket"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/health/par2/bucket/check": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Tests an S3-compatible bucket with settings, saved or not, and changes no settings.
+         *     Masked keys are the saved ones, only for the saved endpoint, bucket, prefix, region and
+         *     addressing (and, for the secret, the saved access key ID). Writes two small objects
+         *     under `probe/` below the prefix and never deletes them. Needs the `par2-bucket`
+         *     experiment.
+         */
+        post: operations["post_bucket_check"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/health/par2/bucket/detach": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Brings every repair kept only in the bucket back to disk, then clears the binding.
+         *     Never deletes bucket objects. Saved PAR2 indexes and recovery packets stay at the
+         *     bucket. Uploads, eviction and collection pause first and stay paused if the detach
+         *     fails; a new request resumes it. After a detach the bucket settings stay saved: turn
+         *     the bucket off in settings to stop using them, or test and save to bind again. Needs
+         *     the `par2-bucket` experiment.
+         */
+        post: operations["post_bucket_detach"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/health/par2/bucket/estimate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Estimates bucket uploads, bucket-only repairs and the next SQLite backup from the local
+         *     catalog. Never contacts the bucket or Usenet and works without the `par2-bucket`
+         *     experiment, so it answers before a bucket is set up, while access is off and before a
+         *     manual backup.
+         */
+        get: operations["get_bucket_estimate"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/health/par2/bucket/uploads": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Pause or resume new uploads, recovery collection and live eviction. Reads continue. */
+        put: operations["put_bucket_uploads"];
+        post?: never;
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -1229,6 +1349,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/notifications": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Delivery results and overflow since startup. No credentials or response bodies. */
+        get: operations["get_notifications"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/notifications/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Send one synthetic notification without changing the saved settings or event status. */
+        post: operations["test_notification"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/nzb/inspect": {
         parameters: {
             query?: never;
@@ -1312,12 +1466,31 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** The running or last test job and the latest speed of each provider. */
+        /**
+         * The running or last test job, the latest verified speed of each provider, and what a
+         *     speed test of each provider would run under.
+         */
         get: operations["get_provider_tests"];
         put?: never;
         post?: never;
-        /** Stops the running test job; depths already saved stay. */
-        delete: operations["delete_provider_tests"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/provider-tests/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Stops test job `id`. Stopping a job that already ended changes nothing. */
+        delete: operations["delete_provider_test"];
         options?: never;
         head?: never;
         patch?: never;
@@ -1352,7 +1525,8 @@ export interface paths {
         /**
          * Opens one connection with a provider's settings, saved or not, and logs in, through
          *     the saved provider proxy when it is on. A masked password is the saved password of
-         *     the provider with the same id.
+         *     the provider with the same id. Busy, without connecting, while a speed test holds the
+         *     providers.
          */
         post: operations["post_provider_check"];
         delete?: never;
@@ -1374,6 +1548,7 @@ export interface paths {
          * Opens a tunnel through a SOCKS5 proxy, saved or not, to a saved provider and reads
          *     its greeting with that provider's TLS setting. Stops before the provider login, so
          *     the proxy tried never gets the provider's username or password. Changes nothing.
+         *     Busy, without connecting, while a speed test holds the providers.
          */
         post: operations["post_proxy_check"];
         delete?: never;
@@ -1393,26 +1568,6 @@ export interface paths {
         get: operations["get_provider_status"];
         put?: never;
         post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/providers/tune-pipeline": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Measures pipeline depths 1, 4, 8 and 16 on every enabled provider in turn and saves
-         *     each provider's best depth.
-         */
-        post: operations["post_tune_pipeline"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1448,7 +1603,12 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Starts a speed test of one saved provider, enabled or not, at its saved settings. */
+        /**
+         * Starts a speed test of one saved provider, enabled or not, at its saved connection
+         *     limit and effective depth. The body states the most bytes the test may download and the
+         *     settings revision of the preview the user saw. The test stores a verified speed and
+         *     changes no setting.
+         */
         post: operations["post_speed_test"];
         delete?: never;
         options?: never;
@@ -1633,7 +1793,11 @@ export interface paths {
          *     changes wait for a restart.
          */
         get: operations["get_settings"];
-        /** Replaces every setting; provider, `WebDAV` and Arr changes apply at once. */
+        /**
+         * Replaces every setting; provider, `WebDAV` and Arr changes apply at once. A document
+         *     without `notification_destinations`, such as one saved before notifications existed,
+         *     keeps the saved destinations; send `[]` to remove them.
+         */
         put: operations["put_settings"];
         post?: never;
         delete?: never;
@@ -2298,6 +2462,31 @@ export interface components {
         };
         /** @enum {string} */
         Backend: "sqlite" | "postgres";
+        /**
+         * @description A manual or scheduled SQLite backup embeds every repair the catalog references. The
+         *     estimate counts bucket-only repairs as fetched from the bucket into the copy.
+         */
+        BackupEstimate: {
+            /** Format: int64 */
+            articles: number;
+            /**
+             * Format: int64
+             * @description Bytes fetching the bucket-only repairs would download (GET).
+             */
+            get_bytes: number;
+            /**
+             * Format: int64
+             * @description Repaired bytes embedded in the copy, bucket-only repairs included.
+             */
+            repair_payload_bytes: number;
+            /**
+             * Format: int64
+             * @description Free space the backup folder needs, as the check before a backup computes it: the
+             *     database's used pages plus the embedded repairs. `null` on PostgreSQL, which backs
+             *     up with its own tools.
+             */
+            sqlite_file_bytes?: number | null;
+        };
         /** @enum {string} */
         BackupKind: "scheduled" | "manual" | "uploaded" | "added";
         BackupPatch: {
@@ -2351,6 +2540,18 @@ export interface components {
             newer: boolean;
             note: string;
             pinned: boolean;
+            /**
+             * Format: int64
+             * @description Their bytes with headers, as repair storage counts them; above
+             *     `repair_quota_bytes` a restore needs `expand_repairs`.
+             */
+            repair_bytes?: number | null;
+            /**
+             * Format: int64
+             * @description Repair files a restore writes at the next start, from the last good check;
+             *     absent until a check of this build.
+             */
+            repair_files?: number | null;
             /** Format: int64 */
             schema_version?: number | null;
             sha256?: string | null;
@@ -2380,6 +2581,11 @@ export interface components {
             keep: number;
             last_restore?: components["schemas"]["LastRestore"] | null;
             legacy?: components["schemas"]["LegacyBackups"] | null;
+            /**
+             * Format: int64
+             * @description Normal repair storage size; restoring more repair bytes needs `expand_repairs`.
+             */
+            repair_quota_bytes: number;
             task?: components["schemas"]["TaskResult"] | null;
             /** @description Why backups are unavailable (PostgreSQL); the rest is empty then. */
             unavailable_reason?: string | null;
@@ -2397,6 +2603,110 @@ export interface components {
             provider: string;
             /** @description The provider's key; none on outages stored before keys were. */
             provider_key?: string | null;
+        };
+        BucketCheck: components["schemas"]["Probe"] & {
+            /**
+             * @description Names the tested destination, addressing and keys in this server run, without
+             *     revealing the keys. Equal settings give an equal value until a restart.
+             */
+            fingerprint: string;
+            /**
+             * Format: uuid
+             * @description The saved settings' revision when the test ran.
+             */
+            revision: string;
+        };
+        /**
+         * @description What enabling, switching off or backing up bucket storage would move. Counts
+         *     references in the local catalog only; the bucket may hold, and bill for, more.
+         *     Decimal bytes.
+         */
+        BucketEstimate: {
+            backup: components["schemas"]["BackupEstimate"];
+            bucket_only: components["schemas"]["BucketOnlyEstimate"];
+            upload: components["schemas"]["UploadEstimate"];
+        };
+        /**
+         * @description Bucket access as the catalog records it.
+         * @enum {string}
+         */
+        BucketMode: "off" | "paused" | "active";
+        /**
+         * @description Repairs whose only copy is in a bucket, bound or not. Turning bucket access off makes
+         *     them unreadable; detaching or switching buckets first brings them back to disk.
+         */
+        BucketOnlyEstimate: {
+            /** Format: int64 */
+            articles: number;
+            /**
+             * Format: int64
+             * @description Bytes one complete GET of each object downloads.
+             */
+            get_bytes: number;
+            /**
+             * Format: int64
+             * @description Local repair storage they take back on disk, local headers included.
+             */
+            local_bytes: number;
+        };
+        /**
+         * @description Why a bucket request failed, without any text from the service.
+         * @enum {string}
+         */
+        BucketProblem: "settings" | "unreachable" | "timeout" | "network" | "tls_untrusted" | "tls_name" | "tls_expired" | "tls" | "redirect" | "region" | "clock" | "credentials" | "permission" | "no_bucket" | "capacity" | "throttled" | "server" | "unsupported" | "rejected" | "missing" | "too_large" | "mismatch" | "absence_unclear" | "ambiguous";
+        BucketStatus: {
+            connection: components["schemas"]["RepairBucketState"];
+            detach?: components["schemas"]["RepairBucketDetach"] | null;
+            /** @description A marker read succeeded, but this connection has no tested write mode. */
+            needs_write_test: boolean;
+            read_problem?: components["schemas"]["BucketProblem"] | null;
+            transfers?: components["schemas"]["Transfers"] | null;
+        };
+        /**
+         * @description Referenced bucket storage and copy work from the local catalog. The provider may
+         *     bill more, such as old versions and objects no row references.
+         */
+        BucketStorage: {
+            /** Format: int64 */
+            bound_at?: number | null;
+            /**
+             * Format: int64
+             * @description Repairs whose only copy is in a bucket, bound or not.
+             */
+            bucket_only_articles: number;
+            /**
+             * Format: int64
+             * @description NZB sources with a bucket-only repair. One source can hold many files; files
+             *     are not counted, since that needs every file's metadata.
+             */
+            bucket_only_sources: number;
+            /**
+             * Format: int64
+             * @description Copies at the bound bucket whose last upload or check failed.
+             */
+            failed_copies: number;
+            /** @description Distinct PAR2 set indexes saved at the bound bucket. */
+            indexes: components["schemas"]["StoredObjects"];
+            /** Format: int64 */
+            last_verified_at?: number | null;
+            mode?: components["schemas"]["BucketMode"] | null;
+            /** @description Distinct repaired-article objects verified at the bound bucket. */
+            patches: components["schemas"]["StoredObjects"];
+            /**
+             * Format: int64
+             * @description Repairs in use without a verified copy at the bound bucket.
+             */
+            pending_uploads: number;
+            /** @description Distinct recovery packets saved at the bound bucket. */
+            recovery: components["schemas"]["StoredObjects"];
+            /**
+             * Format: int64
+             * @description Set indexes and recovery packets saved only at an earlier bucket.
+             */
+            references_elsewhere: number;
+        };
+        BucketUploads: {
+            enabled: boolean;
         };
         /** @description Counters since start; sizes are bytes. */
         CacheView: {
@@ -2479,6 +2789,10 @@ export interface components {
         /** @enum {string} */
         CheckResult: "healthy" | "missing" | "degraded" | "inconclusive" | "damaged";
         /** @enum {string} */
+        CleanupResolution: "database_settings" | "backup_settings" | "manual" | "directory_sync";
+        /** @enum {string} */
+        Conditional: "supported" | "rejected" | "ignored" | "untested";
+        /** @enum {string} */
         ConnectionState: "connected" | "waiting" | "paused" | "failing" | "login_rejected";
         Contents: {
             /** Format: int64 */
@@ -2490,6 +2804,11 @@ export interface components {
         };
         /** @enum {string} */
         ConversionState: "idle" | "running" | "waiting" | "cancelled";
+        /**
+         * @description A current problem with reading the file's repaired articles.
+         * @enum {string}
+         */
+        CoverageIssue: "bucket_detached" | "bucket_off" | "bucket_unavailable" | "copy_failed" | "conflicting_repairs" | "unknown_mapping";
         CutoverProgress: {
             /** Format: int64 */
             done: number;
@@ -2551,6 +2870,7 @@ export interface components {
             /** @description `INFINIDYSK_DATABASE_URL` selects the database; it cannot be moved here. */
             env_managed: boolean;
             migration?: components["schemas"]["MigrationView"] | null;
+            rollback?: components["schemas"]["SqliteRollback"] | null;
             /** @description The SQLite file in use; absent on PostgreSQL. */
             sqlite_path?: string | null;
             /** @description `user@host:port/database` of the PostgreSQL database in use or being copied to. */
@@ -2575,6 +2895,63 @@ export interface components {
         };
         /** @enum {string} */
         DeliveryView: "fuse" | "webdav";
+        /**
+         * @description Where one notification channel sends its messages.
+         *
+         *     Every field is a secret. `Debug` prints only the kind.
+         */
+        Destination: {
+            /** @enum {string} */
+            kind: "discord";
+            url: string;
+        } | {
+            /** @enum {string} */
+            kind: "slack";
+            url: string;
+        } | {
+            chat_id: string;
+            /** @enum {string} */
+            kind: "telegram";
+            token: string;
+            /** Format: int64 */
+            topic_id?: number | null;
+        } | {
+            /** @enum {string} */
+            kind: "gotify";
+            token: string;
+            url: string;
+        } | {
+            /** @enum {string} */
+            kind: "ntfy";
+            token?: string;
+            topic: string;
+            url: string;
+        } | {
+            /** @enum {string} */
+            kind: "pushover";
+            token: string;
+            user_key: string;
+        } | {
+            /** @enum {string} */
+            kind: "webhook";
+            secret?: string;
+            url: string;
+        };
+        DestinationStatus: {
+            /** Format: int64 */
+            dropped: number;
+            error?: string | null;
+            /** Format: uuid */
+            id: string;
+            /** Format: int64 */
+            last_attempt_ms?: number | null;
+            /** Format: int64 */
+            last_success_ms?: number | null;
+            paused_reason?: string | null;
+            /** Format: int64 */
+            retry_at_ms?: number | null;
+            sending: boolean;
+        };
         /** @description Sizes are bytes; counters are since the disk cache started. */
         DiskCacheStatus: {
             /** Format: int64 */
@@ -2855,6 +3232,11 @@ export interface components {
              */
             strm_key: components["schemas"]["Secret"];
         };
+        /**
+         * @description Where the private index of one PAR2 set the file reads is saved.
+         * @enum {string}
+         */
+        IndexState: "saved" | "elsewhere" | "missing";
         /** @enum {string} */
         InspectAccess: "plain" | "password_required" | "password_validated" | "unsupported" | "unknown";
         /** @enum {string} */
@@ -2974,11 +3356,21 @@ export interface components {
          */
         ItemHealth: "unchecked" | "healthy" | "degraded" | "suspect" | "repairing" | "hidden" | "action_needed" | "ignored";
         Job: {
+            /**
+             * Format: int64
+             * @description Most bytes the job may download, held to the remaining quota at the start.
+             */
+            budget_bytes: number;
             /** Format: uuid */
             id: string;
-            kind: components["schemas"]["Kind"];
+            ignore_download_limit: boolean;
+            /**
+             * Format: int32
+             * @description The download limit the job runs under; `null` for none or when ignored.
+             */
+            limit_mb_per_s?: number | null;
             providers: components["schemas"]["Run"][];
-            /** @description The route every provider in the job is tested on: the one in effect at the start. */
+            /** @description The route the test reaches the provider on: the one in effect at the start. */
             route: components["schemas"]["Route"];
             state: components["schemas"]["RunState"];
         };
@@ -3015,8 +3407,6 @@ export interface components {
             /** Format: int64 */
             uses: number;
         };
-        /** @enum {string} */
-        Kind: "speed" | "tune";
         /** @description The last restore, from config key `backup.last_restore`. */
         LastRestore: {
             /** Format: int64 */
@@ -3139,6 +3529,16 @@ export interface components {
             state: components["schemas"]["ConversionState"];
             target?: components["schemas"]["ImportStrategy"] | null;
         };
+        /** @description What opening the connections showed about the account's connection limit. */
+        LimitEvidence: {
+            kind: components["schemas"]["LimitKind"];
+            /** @description English text, safe to show. */
+            reason?: string | null;
+            /** @description Where the refusal came: `greeting`, `auth`, `tcp` and so on. */
+            stage?: string | null;
+        };
+        /** @enum {string} */
+        LimitKind: "none" | "explicit" | "suspected";
         LinkRequest: {
             /** @description Tree path, e.g. `/content/<category>/<job>/<file>`. */
             path: string;
@@ -3431,6 +3831,12 @@ export interface components {
              */
             backup: components["schemas"]["BackupSettings"];
             /**
+             * Format: int32
+             * @description Optional collection only. A zero allowance prevents new Usenet downloads.
+             * @default 0
+             */
+            recovery_download_mb: number;
+            /**
              * @description Jobs that run in the window, once each per window.
              * @default [
              *       "remove-dead-links"
@@ -3493,7 +3899,7 @@ export interface components {
          * @description A maintenance job, in the order the window runs them.
          * @enum {string}
          */
-        MaintenanceJob: "backup-database" | "remove-unlinked" | "remove-unread-downloads" | "remove-dead-links" | "compact-database";
+        MaintenanceJob: "backup-database" | "remove-unlinked" | "remove-unread-downloads" | "remove-dead-links" | "compact-database" | "fetch-recovery-data";
         MaintenanceJobView: {
             /** @description Runs in every window; `scheduled` cannot be turned off. */
             always_scheduled: boolean;
@@ -3541,6 +3947,7 @@ export interface components {
             outcome: components["schemas"]["RunOutcome"];
             /** @description Why the run stopped, or why a held run waits for review. */
             reason?: string | null;
+            recovery?: components["schemas"]["RecoveryReport"] | null;
             /** Format: int64 */
             removed: number;
             /** Format: int64 */
@@ -3571,7 +3978,7 @@ export interface components {
         MaintenanceRun: {
             /**
              * Format: int64
-             * @description Bytes removed, found or reclaimed, like `files`.
+             * @description Bytes removed, found or reclaimed, or bytes charged to the recovery budget.
              */
             bytes: number;
             /**
@@ -3583,7 +3990,7 @@ export interface components {
             /**
              * Format: int64
              * @description Files removed, or for dry runs and held runs the files found; databases
-             *     compacted for compact database.
+             *     compacted for compact database, or recovery packets for fetch recovery data.
              */
             files: number;
             /** Format: int64 */
@@ -3626,6 +4033,11 @@ export interface components {
             /** Format: int64 */
             start_ms: number;
         };
+        /**
+         * @description How completely the file's articles were matched against the repair catalog.
+         * @enum {string}
+         */
+        Mapping: "complete" | "partial" | "unknown";
         Mark: {
             /**
              * Format: int64
@@ -3844,6 +4256,40 @@ export interface components {
             /** @description Keeps the current username when absent. */
             username?: string | null;
         };
+        NotificationDestination: {
+            /** @description Allow a self-hosted destination on the LAN or loopback, including plain HTTP. Plain HTTP sends tokens unencrypted; use HTTPS on any network you do not fully trust. */
+            allow_private: boolean;
+            enabled: boolean;
+            /** @description An empty list subscribes to nothing. */
+            events: components["schemas"]["NotificationEvent"][];
+            /** Format: uuid */
+            id: string;
+            name: string;
+            service: components["schemas"]["Destination"];
+        };
+        /** @enum {string} */
+        NotificationEvent: "queue.import.failed" | "queue.import.completed" | "health.action_needed" | "health.recovered" | "provider.unavailable" | "provider.recovered";
+        NotificationReport: components["schemas"]["NotificationStatus"] & {
+            /**
+             * Format: uuid
+             * @description Match this to the settings revision before displaying results beside a destination.
+             */
+            revision: string;
+        };
+        NotificationStatus: {
+            destinations: components["schemas"]["DestinationStatus"][];
+            /** Format: int64 */
+            dropped: number;
+        };
+        NotificationTest: {
+            destination: components["schemas"]["NotificationDestination"];
+            /** Format: uuid */
+            revision: string;
+        };
+        NotificationTestResult: {
+            error?: string | null;
+            ok: boolean;
+        };
         NzbInspection: {
             archives: components["schemas"]["InspectedArchive"][];
             diagnostics: components["schemas"]["InspectDiagnostics"];
@@ -3922,6 +4368,51 @@ export interface components {
             workloads: components["schemas"]["WorkloadView"][];
             writer_error?: string | null;
         };
+        /**
+         * @description One private, writable S3-compatible destination. Everything is off by default, also
+         *     on installs that already repair with PAR2. The keys are write-only: the API returns
+         *     them masked, and a masked key is reused only for the destination it was saved for.
+         */
+        Par2Bucket: {
+            /** @default  */
+            access_key_id: components["schemas"]["Secret"];
+            /** @default  */
+            bucket: string;
+            /**
+             * @description Store verified repairs in the bucket. Needs the `par2-bucket` experiment.
+             * @default false
+             */
+            enabled: boolean;
+            /**
+             * @description HTTPS address of the service, without the bucket or a path, like
+             *     `https://s3.eu-central-1.example.com`.
+             * @default
+             */
+            endpoint: string;
+            /**
+             * @description Put the bucket in the path (`https://host/bucket/key`) instead of the host name
+             *     (`https://bucket.host/key`).
+             * @default true
+             */
+            path_style: boolean;
+            /**
+             * @description Folder for this installation's objects, ending in `/`. Give each writer its own.
+             * @default infinidysk/
+             */
+            prefix: string;
+            /**
+             * @description The bucket's region; services without regions accept `us-east-1` or `auto`.
+             * @default us-east-1
+             */
+            region: string;
+            /**
+             * @description Keep PAR2 recovery data that repair already read. Applies only while `enabled`.
+             * @default false
+             */
+            save_recovery: boolean;
+            /** @default  */
+            secret_access_key: components["schemas"]["Secret"];
+        };
         Par2Job: {
             /** Format: int32 */
             attempts: number;
@@ -3956,6 +4447,8 @@ export interface components {
             verify_only: boolean;
         };
         Par2Jobs: {
+            bucket?: components["schemas"]["BucketStorage"] | null;
+            cleanup_pause?: components["schemas"]["RepairCleanupPause"] | null;
             enabled: boolean;
             /** @description Pending jobs, then the latest finished ones. */
             jobs: components["schemas"]["Par2Job"][];
@@ -3968,6 +4461,7 @@ export interface components {
             storage_used_bytes?: number | null;
         };
         Par2Status: {
+            coverage?: components["schemas"]["RepairCoverage"] | null;
             enabled: boolean;
             /**
              * @description A saved repair still waits for the FUSE mount to refresh, even when
@@ -4232,6 +4726,29 @@ export interface components {
         };
         /** @enum {string} */
         PreviewState: "none" | "running" | "ready";
+        /** @description What the connection test found. */
+        Probe: {
+            /** @description How the service treats `If-None-Match: *` on `PUT`. */
+            conditional_writes: components["schemas"]["Conditional"];
+            /**
+             * Format: int64
+             * @description Time for the whole test.
+             */
+            latency_ms: number;
+            /** @description `problem` as one sentence. */
+            message?: string | null;
+            /**
+             * Format: int32
+             * @description Objects the test left under `probe/` below the prefix. A lifecycle rule that
+             *     expires `probe/` alone removes them.
+             */
+            objects_left: number;
+            /** @description Reads and writes work and a safe write mode exists. */
+            ok: boolean;
+            problem?: components["schemas"]["BucketProblem"] | null;
+            steps: components["schemas"]["Step"][];
+            write_mode?: components["schemas"]["WriteMode"] | null;
+        };
         Problem: {
             path: string;
             reason: string;
@@ -4332,7 +4849,7 @@ export interface components {
             /**
              * Format: uuid
              * @description Stable across edits, so masked secrets can be matched back.
-             * @default 01a27390-f901-76b7-9a8f-f09480931470
+             * @default 01a28bfe-b325-777c-b0e7-fb3372e42d09
              */
             id: string;
             /**
@@ -4346,7 +4863,7 @@ export interface components {
             password: components["schemas"]["Secret"];
             /**
              * Format: int32
-             * @description BODY requests in flight per connection, `1..=16`; Auto-Tune Pipeline sets it.
+             * @description BODY requests in flight per connection, `1..=16`; only a settings save changes it.
              * @default 4
              */
             pipeline_depth: number;
@@ -4731,9 +5248,59 @@ export interface components {
              */
             since?: number | null;
         };
+        RecoveryReport: {
+            /**
+             * Format: int64
+             * @description Per-run provider allowance and charges including uncertain transfers.
+             */
+            budget_bytes: number;
+            budget_exhausted: boolean;
+            /** Format: int64 */
+            complete_sets: number;
+            /** Format: int64 */
+            covered_sources: number;
+            /**
+             * Format: int64
+             * @description Packet content, not the cost of discovery and whole article downloads.
+             */
+            packet_bytes: number;
+            /**
+             * Format: int64
+             * @description Missing recovery packets with a known slice size, before the run.
+             */
+            packets: number;
+            /** Format: int64 */
+            saved_indexes: number;
+            /** Format: int64 */
+            saved_packets: number;
+            /** Format: int64 */
+            sets: number;
+            /** Format: int64 */
+            skipped_sources: number;
+            /**
+             * Format: int64
+             * @description Imported sources and sources known to hold the complete target.
+             */
+            sources: number;
+            /** Format: int64 */
+            unindexed_sets: number;
+            /**
+             * Format: int64
+             * @description No complete set list, so these sources have no reliable total.
+             */
+            unknown_inventory_sources: number;
+            /** Format: int64 */
+            unsized_packets: number;
+            /** Format: int64 */
+            unsized_sets: number;
+            /** Format: int64 */
+            used_bytes: number;
+        };
         /**
-         * @description A release health asked an Arr to replace. NZBs with its name or any of its articles
-         *     fail to import until it expires.
+         * @description A release health asked an Arr to replace. Until it expires, an NZB fails to import if
+         *     a single file's first article id matches one of its remembered ids; other article
+         *     positions are not compared. An NZB matching only its name imports with a full 100%
+         *     availability check of the files it keeps, never during an inspection.
          */
         RejectedRelease: {
             /**
@@ -4792,6 +5359,131 @@ export interface components {
             /** @description Mount paths that stop working; library links pointing at them break. */
             links: string[];
             path: string;
+        };
+        /** @description A detach in this server run. Decimal bytes. */
+        RepairBucketDetach: {
+            /**
+             * Format: int64
+             * @description Repairs kept only in the bucket when the detach started.
+             */
+            articles: number;
+            /**
+             * Format: int64
+             * @description Bytes the object reads downloaded (GET).
+             */
+            get_bytes: number;
+            /**
+             * Format: int64
+             * @description Saved PAR2 set indexes and recovery packets at the bucket. They stay there and
+             *     repairs cannot use them once detached.
+             */
+            left_indexes: number;
+            /** Format: int64 */
+            left_recovery_packets: number;
+            /** @description Why the detach stopped; set when `state` is `failed`. */
+            reason?: string | null;
+            /**
+             * Format: int64
+             * @description Back on disk and verified.
+             */
+            restored: number;
+            state: components["schemas"]["RepairBucketDetachState"];
+            /**
+             * Format: int64
+             * @description Repairs whose object was missing or did not match. They keep their bucket
+             *     reference; with any, the bucket stays bound.
+             */
+            unreadable: number;
+        };
+        /** @enum {string} */
+        RepairBucketDetachState: "restoring" | "detached" | "failed";
+        /** @description Where the bucket stands, for status displays. */
+        RepairBucketState: {
+            /** @enum {string} */
+            state: "disabled";
+        } | {
+            bound: boolean;
+            /** @enum {string} */
+            state: "off";
+        } | {
+            /** @enum {string} */
+            state: "unbound";
+        } | {
+            /** @enum {string} */
+            state: "reconnect";
+        } | {
+            /** @enum {string} */
+            state: "connecting";
+        } | {
+            /** @enum {string} */
+            state: "ready";
+            uploads: boolean;
+        } | {
+            problem: components["schemas"]["BucketProblem"];
+            /** @enum {string} */
+            state: "unavailable";
+        } | {
+            /** @enum {string} */
+            state: "mismatch";
+        };
+        RepairCleanupPause: {
+            /** @description Which saved database prevented repair cleanup from running. */
+            database: components["schemas"]["RollbackDatabase"];
+            /** @description Path to the affected saved database on disk. */
+            path: string;
+            /** @description Why the saved database could not be read reliably. */
+            reason: string;
+            /** @description Where the operator can resolve the saved copy without automatic deletion. */
+            resolution: components["schemas"]["CleanupResolution"];
+        };
+        /**
+         * @description The repaired articles one file reads, by where their verified bytes are. Counts each
+         *     posted article once, including articles of an archive volume the file shares.
+         */
+        RepairCoverage: {
+            /**
+             * Format: int64
+             * @description On disk and verified at the bound bucket.
+             */
+            both: number;
+            /**
+             * Format: int64
+             * @description Only at the bound bucket.
+             */
+            bucket_only: number;
+            /** @description Reading the whole file needs a bucket. */
+            depends_on_bucket: boolean;
+            /**
+             * Format: int64
+             * @description Only at a bucket this install is not bound to now.
+             */
+            detached: number;
+            /**
+             * Format: int64
+             * @description Copies at the bound bucket whose last upload or check failed.
+             */
+            failed: number;
+            issues: components["schemas"]["CoverageIssue"][];
+            /**
+             * Format: int64
+             * @description Latest complete check of one of these articles at the bound bucket.
+             */
+            last_verified_at?: number | null;
+            /** Format: int64 */
+            local_only: number;
+            mapping: components["schemas"]["Mapping"];
+            /**
+             * Format: int64
+             * @description Posted files the file reads that name no PAR2 set.
+             */
+            posted_files_without_set: number;
+            /** @description The PAR2 sets the file reads, in file order. */
+            sets: components["schemas"]["SetCoverage"][];
+            /**
+             * Format: int64
+             * @description Placeholders whose repair state is unknown because their posted range is.
+             */
+            unknown_articles: number;
         };
         RescueView: {
             /** Format: int64 */
@@ -4903,35 +5595,54 @@ export interface components {
             value: string;
         };
         /**
+         * @description Which saved rollback database prevented repair cleanup from running.
+         * @enum {string}
+         */
+        RollbackDatabase: "previous_sqlite" | "cutover" | "undo";
+        /**
          * @description How a test reached the provider.
          * @enum {string}
          */
         Route: "direct" | "socks5";
         /** @description One provider's part of a job. */
         Run: {
-            /** @description Whether `recommended_depth` was saved. */
-            applied: boolean;
-            /** @description Connections the test opens. */
-            connections: number;
-            /** Format: int32 */
-            current_depth: number;
-            /** @description Auto-tune: one sample per pipeline depth tried, in order. */
-            depths: components["schemas"]["Sample"][];
-            error?: string | null;
+            /** @description The saved connection limit. */
+            configured_connections: number;
+            error?: components["schemas"]["TestProblem"] | null;
+            limit_evidence?: components["schemas"]["LimitEvidence"] | null;
             name: string;
-            /** @description What the test is doing now. */
-            phase: string;
+            /**
+             * @description Most authenticated connections open at once, the reserve included; `null` until
+             *     the connections opened.
+             */
+            peak_open_connections?: number | null;
+            phase?: components["schemas"]["TestPhase"] | null;
             /** Format: uuid */
             provider_id: string;
-            /** Format: int32 */
-            recommended_depth?: number | null;
+            /**
+             * Format: int64
+             * @description NNTP bytes read for this job, including setup, article checks and cleanup.
+             */
+            received_bytes: number;
+            /** @description Idle connections kept for playback during the test. */
+            reserved_connections?: number | null;
             sample?: components["schemas"]["Sample"] | null;
+            /** @description This run's speed replaced the stored one. */
+            saved: boolean;
             state: components["schemas"]["RunState"];
+            /**
+             * @description Tested connections that completed an article in the measured window; `null`
+             *     until it ends.
+             */
+            sustained_connections?: number | null;
+            /** @description Connections the test sent requests on. */
+            tested_connections?: number | null;
+            warnings: components["schemas"]["TestWarning"][];
         };
         /** @enum {string} */
         RunOutcome: "finished" | "held" | "stopped" | "cancelled" | "interrupted";
         /** @enum {string} */
-        RunState: "pending" | "running" | "done" | "failed" | "cancelled";
+        RunState: "pending" | "running" | "stopping" | "done" | "failed" | "cancelled";
         /** @enum {string} */
         RunTrigger: "manual" | "window" | "review";
         Sab: {
@@ -4957,32 +5668,68 @@ export interface components {
              */
             unread_api_key: components["schemas"]["Secret"];
         };
-        /** @description NNTP data received in a timed run: a warm-up, then the measured window. */
+        /** @description Progress of a timed run and, once it ends, its result. */
         Sample: {
+            /** @description Valid article replies, warm-up included, to the end of the measurement. */
             articles: number;
+            body?: components["schemas"]["TestPercentiles"] | null;
             /**
              * Format: int64
-             * @description NNTP bytes received since the first request, warm-up included; they count against
-             *     the quota.
+             * @description NNTP bytes from the first request, warm-up included, to the end of the
+             *     measurement. The run's `received_bytes` counts setup, the drain and cleanup too.
              */
             bytes: number;
+            /**
+             * Format: int64
+             * @description Decoded article bytes of the window's replies; the speed counts NNTP bytes.
+             */
+            decoded_bytes: number;
+            /** @description Requests in flight per tested connection. */
             depth: number;
             /**
              * Format: int64
-             * @description Planned length of the run, warm-up included.
+             * @description From the first request to now, or to the end of the measurement once it ended.
+             *     The drain of replies still owed after it is not included.
              */
-            duration_ms: number;
-            /** Format: int64 */
             elapsed_ms: number;
-            failed: number;
+            /**
+             * Format: int64
+             * @description Longest time a tested connection received no byte while it waited for a reply
+             *     in the measured window. Local bandwidth pacing does not count.
+             */
+            longest_silence_ms?: number | null;
             /**
              * Format: double
-             * @description Decimal MB per second of NNTP data received during the measured window; since
-             *     the start while warming up.
+             * @description Decimal MB per second of NNTP data in the measured window; `null` while warming
+             *     up, and after the run ends unless it is `done`.
              */
-            mb_per_s: number;
-            /** @description Still warming up; `mb_per_s` is then the rate since the start. */
+            mb_per_s?: number | null;
+            /**
+             * Format: int64
+             * @description Test articles this run downloaded that the job had handed out before.
+             */
+            repeats: number;
+            /** @description MB/s of each one-second interval of the measured window. */
+            seconds_mb_per_s: number[];
+            /**
+             * @description Silences of at least 1 s on a tested connection while it waited for a reply in
+             *     the measured window; each silence counts once per connection, however many
+             *     seconds it spans. Local bandwidth pacing does not count.
+             */
+            stalls: number;
+            status_wait?: components["schemas"]["TestPercentiles"] | null;
             warming: boolean;
+            /** Format: int64 */
+            warmup_ms: number;
+            /** @description Valid article replies in the measured window. */
+            window_articles: number;
+            /**
+             * Format: int64
+             * @description NNTP bytes of the measured window so far; never the drain after it.
+             */
+            window_bytes: number;
+            /** Format: int64 */
+            window_ms: number;
         };
         /** @description A file waiting for health work. */
         ScheduledCheck: {
@@ -5016,6 +5763,22 @@ export interface components {
             parts: number;
             /** Format: int64 */
             segments: number;
+        };
+        /** @description Saved PAR2 data of one set, separate from what the file's repairs depend on. */
+        SetCoverage: {
+            index: components["schemas"]["IndexState"];
+            /** Format: int64 */
+            index_verified_at?: number | null;
+            /**
+             * Format: int64
+             * @description Recovery packets saved with the index.
+             */
+            recovery_packets: number;
+            /**
+             * Format: int64
+             * @description Packets kept per set at most.
+             */
+            recovery_target: number;
         };
         Settings: {
             /**
@@ -5076,6 +5839,7 @@ export interface components {
              *         "dir": "",
              *         "keep": 3
              *       },
+             *       "recovery_download_mb": 0,
              *       "scheduled": [
              *         "remove-dead-links"
              *       ],
@@ -5126,6 +5890,26 @@ export interface components {
              *     }
              */
             network: components["schemas"]["Network"];
+            /**
+             * @description At most 32 destinations. Each enabled subscription has its own delivery queue.
+             * @default []
+             */
+            notification_destinations: components["schemas"]["NotificationDestination"][];
+            /**
+             * @description S3-compatible storage for PAR2 repairs and recovery data.
+             * @default {
+             *       "access_key_id": "",
+             *       "bucket": "",
+             *       "enabled": false,
+             *       "endpoint": "",
+             *       "path_style": true,
+             *       "prefix": "infinidysk/",
+             *       "region": "us-east-1",
+             *       "save_recovery": false,
+             *       "secret_access_key": ""
+             *     }
+             */
+            par2_bucket: components["schemas"]["Par2Bucket"];
             /**
              * @default {
              *       "disk_cache_dir": null,
@@ -5235,18 +6019,116 @@ export interface components {
             files: number;
             reason: components["schemas"]["SkipReason"];
         };
+        /** @description A verified speed, stored apart from the settings. */
         Speed: {
             /**
              * Format: int64
              * @description Unix milliseconds.
              */
             at: number;
+            configured_connections?: number | null;
+            /** @description Decimal seed for replaying the shuffle, kept as text for a lossless JSON round trip. */
+            corpus_seed?: string | null;
+            depth?: number | null;
+            /** @description Whether this run bypassed the configured limit. */
+            ignore_download_limit?: boolean | null;
+            limit_evidence?: components["schemas"]["LimitKind"] | null;
+            /**
+             * Format: int32
+             * @description The download limit the test ran under; absent for none or when ignored.
+             */
+            limit_mb_per_s?: number | null;
             /**
              * Format: double
              * @description Decimal MB per second of NNTP data received during the measured window.
              */
             mb_per_s: number;
+            peak_open_connections?: number | null;
+            /**
+             * Format: int64
+             * @description Test articles downloaded a second time in the job.
+             */
+            repeats?: number | null;
+            reserved_connections?: number | null;
             route?: components["schemas"]["Route"] | null;
+            sustained_connections?: number | null;
+            tested_connections?: number | null;
+        };
+        /** @description What a speed test of one saved provider would run under, computed when asked. */
+        SpeedTestPreview: {
+            /** @description This entry or a likely sibling has a block quota, so a start needs `allow_block`. */
+            block_consent_required: boolean;
+            /** @description Requests in flight per tested connection. */
+            depth: number;
+            /**
+             * Format: int64
+             * @description Likely bytes a speed test uses, from the latest speed on the same route; `null`
+             *     when no comparable speed exists.
+             */
+            estimate_bytes?: number | null;
+            /**
+             * Format: int64
+             * @description Upper bound on the budget a test needs before it sends any BODY: one full
+             *     pipeline for the saved connections (minus the playback reserve) and depth, one
+             *     more article per tested connection, plus closing the sockets (or opening and
+             *     closing them, whichever is larger). The runner refuses a budget below its own
+             *     version of this floor. A full-capacity test needs room above this for the
+             *     12-second download.
+             */
+            in_flight_bytes: number;
+            /**
+             * Format: int32
+             * @description The download limit a test runs under unless the start ignores it; `null` for no
+             *     limit.
+             */
+            limit_mb_per_s?: number | null;
+            /**
+             * Format: int64
+             * @description Bytes left before the tightest quota of this entry and its likely siblings; `null`
+             *     when none has a quota. Other clients' use of the account is unknown.
+             */
+            remaining_quota_bytes?: number | null;
+            /**
+             * Format: uuid
+             * @description The settings `revision` this preview was computed from. A start sends it back.
+             */
+            revision: string;
+            /** @description How a test would reach the provider now. */
+            route: components["schemas"]["Route"];
+            /**
+             * @description Connections the test sends requests on if every configured connection opens
+             *     (configured connections minus the playback reserve).
+             */
+            tested_connections: number;
+        };
+        /** @description The body of `POST /api/v1/providers/{id}/speed-test`. */
+        SpeedTestRequest: {
+            /** @description Consent to spend a block quota of this provider or a likely sibling. */
+            allow_block?: boolean;
+            /**
+             * Format: int64
+             * @description Most bytes the test may download from this provider, `1..=2^53-1`. It is held to
+             *     the remaining quota.
+             */
+            budget_bytes: number;
+            /** @description Run this one test without the download limit. */
+            ignore_download_limit?: boolean;
+            /**
+             * Format: uuid
+             * @description The `revision` of the preview the user saw.
+             */
+            revision: string;
+        };
+        SqliteRollback: {
+            revision: string;
+            /** Format: int64 */
+            size_bytes: number;
+            /** @enum {string} */
+            status: "ready";
+        } | {
+            reason: string;
+            /** @enum {string} */
+            status: "blocked";
         };
         Started: {
             /** Format: uuid */
@@ -5281,8 +6163,23 @@ export interface components {
             update?: components["schemas"]["Update"] | null;
             version: string;
         };
+        Step: {
+            /** Format: int64 */
+            latency_ms: number;
+            name: components["schemas"]["StepName"];
+            /** @description The request got the answer the test needs. */
+            ok: boolean;
+        };
+        /** @enum {string} */
+        StepName: "create_only" | "read_back" | "repeat_create" | "plain_write" | "absent_read";
         /** @enum {string} */
         Storage: "nzb_file" | "multipart";
+        StoredObjects: {
+            /** Format: int64 */
+            encoded_bytes: number;
+            /** Format: int64 */
+            objects: number;
+        };
         SupportPackRequest: {
             /** @description Add the read traces the server still holds. */
             include_traces?: boolean;
@@ -5299,13 +6196,50 @@ export interface components {
             name: string;
             reason: string;
         };
+        /** @description Nearest-rank percentiles in milliseconds. */
+        TestPercentiles: {
+            /** Format: double */
+            p50: number;
+            /** Format: double */
+            p90: number;
+            /** Format: double */
+            p99: number;
+        };
+        /**
+         * @description What a running test is doing.
+         * @enum {string}
+         */
+        TestPhase: "preparing" | "waiting" | "opening" | "warming_up" | "measuring" | "cleaning_up";
+        /** @description A failure or stop, with an English detail safe to show. */
+        TestProblem: {
+            /** @description English text; the UI shows it next to its own words for `reason`. */
+            detail: string;
+            reason: components["schemas"]["TestReason"];
+        };
+        /**
+         * @description Why a test stopped or failed.
+         * @enum {string}
+         */
+        TestReason: "cancelled" | "shutdown" | "settings_changed" | "playback" | "busy" | "time_limit" | "test_nzb" | "connect" | "budget" | "quota" | "article_missing" | "invalid_reply" | "connection_lost" | "incomplete" | "idle_connections" | "no_progress" | "internal";
         TestStatus: {
             job?: components["schemas"]["Job"] | null;
-            /** @description Latest speed test result by provider id. */
+            /**
+             * @description What a speed test of each saved provider, enabled or not, would run under, by
+             *     provider id. Computed for each request from the settings and usage counters.
+             */
+            previews: {
+                [key: string]: components["schemas"]["SpeedTestPreview"];
+            };
+            /** @description Latest verified speed by provider id. */
             speeds: {
                 [key: string]: components["schemas"]["Speed"];
             };
         };
+        /**
+         * @description Something about a finished run the user should know.
+         * @enum {string}
+         */
+        TestWarning: "reduced_capacity" | "single_connection" | "permits_limited" | "stalls" | "repeated_articles" | "cleanup_unverified" | "not_stored";
         TopRead: {
             /** Format: uuid */
             item_id: string;
@@ -5411,6 +6345,22 @@ export interface components {
              * @description Unix milliseconds; absent while tracing is off.
              */
             until?: number | null;
+        };
+        /**
+         * @description Complete object bodies on this connection, including verification and marker reads.
+         *     A lost PUT reply cannot confirm an upload. These counts exclude partial transfers,
+         *     service errors and HTTP overhead, and never enter provider statistics.
+         */
+        Transfers: {
+            /** Format: int64 */
+            downloaded_bytes: number;
+            /**
+             * Format: int64
+             * @description Unix milliseconds of the last complete GET or acknowledged PUT.
+             */
+            last_success_at?: number | null;
+            /** Format: int64 */
+            uploaded_bytes: number;
         };
         /** @description Concrete performance values: a preset with its overrides applied. */
         Tuning: {
@@ -5579,6 +6529,30 @@ export interface components {
              */
             nzb: string;
         };
+        /**
+         * @description Uploads a bucket would still need for the repairs in use. An upper bound: an object
+         *     that is already present is read, not written again.
+         */
+        UploadEstimate: {
+            /** Format: int64 */
+            articles: number;
+            /**
+             * Format: int64
+             * @description Encoded object bytes the uploads send (PUT request bodies), headers included.
+             */
+            put_bytes: number;
+            scope: components["schemas"]["UploadScope"];
+            /**
+             * Format: int64
+             * @description Bytes the complete read-back that verifies each upload downloads (GET).
+             */
+            verify_get_bytes: number;
+        };
+        /**
+         * @description Which repairs the upload estimate covers.
+         * @enum {string}
+         */
+        UploadScope: "bound_bucket" | "all_local";
         UsageStatus: {
             /** @description By provider id. */
             providers: {
@@ -5644,6 +6618,11 @@ export interface components {
             /** @description `stream`, `queue` or `health`. */
             workload: string;
         };
+        /**
+         * @description How [`Bucket::store`] avoids replacing an object; the connection test picks it.
+         * @enum {string}
+         */
+        WriteMode: "conditional" | "check_then_write";
     };
     responses: never;
     parameters: never;
@@ -6248,7 +7227,13 @@ export interface operations {
     };
     post_restore: {
         parameters: {
-            query?: never;
+            query?: {
+                /**
+                 * @description Restore repair files beyond the normal repair storage size
+                 *     (`repair_quota_bytes`). Without it such a restore fails with 409.
+                 */
+                expand_repairs?: boolean;
+            };
             header?: never;
             path: {
                 name: string;
@@ -6273,6 +7258,7 @@ export interface operations {
                     "application/json": components["schemas"]["ApiError"];
                 };
             };
+            /** @description not enough space, more repairs than the normal storage without `expand_repairs`, or other backup work */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -6506,6 +7492,42 @@ export interface operations {
                 };
             };
             503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    delete_rollback: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                revision: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            500: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -7330,6 +8352,182 @@ export interface operations {
             };
         };
     };
+    get_bucket: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BucketStatus"];
+                };
+            };
+        };
+    };
+    post_bucket_check: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Par2Bucket"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BucketCheck"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    post_bucket_detach: {
+        parameters: {
+            query?: {
+                /**
+                 * @description Let local repair storage grow past its normal size (`repair_quota_bytes` of
+                 *     `GET /api/v1/backups`). Without it such a detach fails with 409.
+                 */
+                expand_repairs?: boolean;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description detached at once: no repair was kept only in the bucket */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BucketStatus"];
+                };
+            };
+            /** @description bringing repairs back in the background; `detach` reports progress */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BucketStatus"];
+                };
+            };
+            /** @description no bucket bound, a detach running, the bucket not connected, not enough space, or more repairs than the normal storage without `expand_repairs` */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    get_bucket_estimate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BucketEstimate"];
+                };
+            };
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    put_bucket_uploads: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BucketUploads"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BucketStatus"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
     get_rejected_releases: {
         parameters: {
             query?: never;
@@ -7398,6 +8596,8 @@ export interface operations {
                 status?: components["schemas"]["HistoryStatus"];
                 /** @description Hides old stored failures without deleting them; missing-folder completed jobs still match `status=failed` at any age but return `completed`. */
                 failed_max_age_ms?: number;
+                /** @description Hide finished jobs at or before this finish time (Unix milliseconds). */
+                finished_after_ms?: number;
             };
             header?: never;
             path?: never;
@@ -8036,6 +9236,64 @@ export interface operations {
             };
         };
     };
+    get_notifications: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NotificationReport"];
+                };
+            };
+        };
+    };
+    test_notification: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NotificationTest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NotificationTestResult"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
     post_nzb_inspect: {
         parameters: {
             query?: never;
@@ -8165,11 +9423,13 @@ export interface operations {
             };
         };
     };
-    delete_provider_tests: {
+    delete_provider_test: {
         parameters: {
             query?: never;
             header?: never;
-            path?: never;
+            path: {
+                id: string;
+            };
             cookie?: never;
         };
         requestBody?: never;
@@ -8179,6 +9439,15 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Not the current or last job */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
             };
         };
     };
@@ -8282,42 +9551,6 @@ export interface operations {
             };
         };
     };
-    post_tune_pipeline: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            202: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Started"];
-                };
-            };
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiError"];
-                };
-            };
-            /** @description A test is already running */
-            409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiError"];
-                };
-            };
-        };
-    };
     post_provider_retry: {
         parameters: {
             query?: never;
@@ -8356,7 +9589,11 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SpeedTestRequest"];
+            };
+        };
         responses: {
             202: {
                 headers: {
@@ -8364,6 +9601,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Started"];
+                };
+            };
+            /** @description Invalid options or missing consent */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
                 };
             };
             404: {
@@ -8374,7 +9620,7 @@ export interface operations {
                     "application/json": components["schemas"]["ApiError"];
                 };
             };
-            /** @description A test is already running */
+            /** @description A test is running, playback is active, the quota is used up or the revision is stale */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -8704,6 +9950,15 @@ export interface operations {
             };
             /** @description Invalid or locked by the environment */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description The kept notification destinations changed during the write */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

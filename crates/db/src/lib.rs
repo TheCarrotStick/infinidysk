@@ -40,6 +40,7 @@ mod media_probe;
 pub mod metrics;
 mod queue;
 pub mod repair;
+pub mod repair_bucket;
 pub mod repair_jobs;
 pub mod replacements;
 pub mod transfer;
@@ -52,7 +53,7 @@ pub use handoffs::Handoff;
 pub use health::{
     ActionNeeded, ActionNeededList, Blocklisted, CheckVerdict, Finish, FirstCheck, Guarded,
     HealthCheck, HealthFilter, HealthMetadata, HealthResult, HealthState, HealthStatus, Recheck,
-    RejectedRelease, Repair, Structural, UserAction, UserRequest,
+    RejectedRelease, Rejection, Repair, StepWrite, Structural, UserAction, UserRequest,
 };
 pub use history::{HistoryEntry, HistoryQuery, JobStatus};
 pub use library::{Conversion, ConversionOwner};
@@ -177,6 +178,8 @@ pub enum Error {
     RepairQueueFull,
     #[error("repair publication conflicts with an immutable reference")]
     RepairConflict,
+    #[error("repair bucket reference has an invalid {0}")]
+    BucketReference(&'static str),
 }
 
 impl From<sqlx::Error> for Error {

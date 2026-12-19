@@ -8,16 +8,23 @@ use infinidysk_core::{
 use infinidysk_db::transfer::{self, Capture, PgConnection};
 use infinidysk_db::{
     Blocklisted, Conversion, Db, Handoff, HealthCheck, HealthResult, HealthState, HealthStatus,
-    HistoryEntry, Item, JobStatus, QueueEntry, Recheck, Repair, repair::Owner,
+    HistoryEntry, Item, JobStatus, QueueEntry, Recheck, Repair,
+    repair::Owner,
+    repair_bucket::{Mode, Object, RecoverySaved},
 };
 use sqlx::{AssertSqlSafe, SqlitePool};
 use std::path::PathBuf;
 use std::time::Duration;
 
 /// Every table, as the copy lists them.
-const ALL: [&str; 26] = [
+const ALL: [&str; 31] = [
     "blobs",
     "repair_patches",
+    "repair_patch_copies",
+    "repair_bucket",
+    "repair_bucket_sets",
+    "repair_bucket_recovery",
+    "repair_bucket_inventory",
     "items",
     "queue",
     "repair_jobs",
@@ -142,6 +149,9 @@ struct Seeded {
     file: Item,
     meta: BlobId,
     history: JobId,
+    /// A queued import waiting for `waiting`, its PAR2 repair.
+    queued: JobId,
+    waiting: uuid::Uuid,
 }
 
 /// One row or more in every table.
@@ -209,9 +219,54 @@ async fn seed(s: &Sqlite) -> Seeded {
             .await
             .expect("publish")
     );
+    let bucket = db
+        .bind_repair_bucket([7; 32], "v1/marker/1", [8; 32], Mode::Active, 1)
+        .await
+        .expect("bind")
+        .expect("unbound");
+    let stored = |kind: &str| Object {
+        key: format!(
+            "{kind}x{}{}",
+            if kind == "v1/index/" { '/' } else { '.' },
+            "05".repeat(32)
+        ),
+        sha256: [5; 32],
+        encoded_bytes: 9,
+    };
+    let work = db
+        .pending_patch_copies(&bucket, None, 0, 1)
+        .await
+        .expect("pending");
+    assert!(
+        db.plan_patch_copy(&bucket, &work[0], &stored("v1/patch/"))
+            .await
+            .expect("plan")
+    );
+    assert!(
+        db.confirm_patch_copy(&bucket, &work[0], &stored("v1/patch/"), 2)
+            .await
+            .expect("confirm")
+    );
+    assert!(
+        db.save_bucket_index(&bucket, &source, [1; 16], 4, &stored("v1/index/"), 2)
+            .await
+            .expect("index")
+    );
+    assert_eq!(
+        db.save_bucket_recovery(&bucket, &source, [1; 16], 4, 0, &stored("v1/recovery/"), 2)
+            .await
+            .expect("recovery"),
+        RecoverySaved::Saved
+    );
+    assert!(
+        db.record_set_inventory(&bucket, &source, &[[1; 16], [9; 16]])
+            .await
+            .expect("inventory")
+    );
+    let queued = JobId::new();
     db.enqueue(
         &QueueEntry {
-            id: JobId::new(),
+            id: queued,
             created_at: 1,
             file_name: "job.nzb".into(),
             job_name: "job".into(),
@@ -341,6 +396,14 @@ async fn seed(s: &Sqlite) -> Seeded {
         .await
         .expect("claim with file coverage")
         .expect("queued repair");
+    let waiting = db
+        .request_par2(Owner::Queue(queued), false, 8)
+        .await
+        .expect("import repair request")
+        .expect("import repair");
+    db.retry_job_after_par2(queued, waiting, 1_000, "Waiting for PAR2 repair.")
+        .await
+        .expect("park");
     {
         use sha2::{Digest as _, Sha256};
         db.stage_legacy_repair(
@@ -360,6 +423,8 @@ async fn seed(s: &Sqlite) -> Seeded {
         file,
         meta,
         history,
+        queued,
+        waiting,
     }
 }
 
@@ -501,6 +566,22 @@ async fn copy_then_verify_matches() {
         copy.admin().await.expect("admin"),
         s.db.admin().await.expect("admin")
     );
+    // The import keeps its wait, and ending the repair on the copy ends it.
+    let retry_at = |db: &Db| {
+        let db = db.clone();
+        async move {
+            db.queue()
+                .await
+                .expect("queue")
+                .into_iter()
+                .find(|job| job.id == seeded.queued)
+                .expect("queued")
+                .retry_at
+        }
+    };
+    assert_eq!(retry_at(&copy).await, Some(1_000));
+    copy.cancel_par2(seeded.waiting, 9).await.expect("cancel");
+    assert_eq!(retry_at(&copy).await, None);
     copy.close().await;
     pg.drop().await;
     s.close().await;

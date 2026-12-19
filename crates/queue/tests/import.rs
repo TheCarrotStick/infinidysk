@@ -181,8 +181,18 @@ async fn queue_budgeted(
 }
 
 async fn run(queue: &Queue, db: &Db, xml: &[u8]) -> infinidysk_db::HistoryEntry {
+    run_as(queue, db, "job.nzb", xml).await
+}
+
+/// [`run`] with the NZB submitted as `file_name`.
+async fn run_as(
+    queue: &Queue,
+    db: &Db,
+    file_name: &str,
+    xml: &[u8],
+) -> infinidysk_db::HistoryEntry {
     let job = Submission {
-        file_name: "job.nzb",
+        file_name,
         category: "tv",
         priority: 0,
         post_processing: 0,
@@ -733,6 +743,103 @@ async fn missing_import(complete_during_import: bool) {
         .unwrap()
         .unwrap();
     assert_eq!(repair.state, if complete_during_import { 3 } else { 0 });
+    // A finished repair needs no backoff; a pending one keeps it.
+    let due = db.next_jobs(infinidysk_db::now_ms(), 10).await.unwrap();
+    assert_eq!(due.iter().any(|j| j.id == id), complete_during_import);
+}
+
+/// How the repair a waiting import asked for ends.
+#[derive(Clone, Copy, Debug)]
+enum RepairEnd {
+    Unavailable,
+    Cancelled,
+    Deferred,
+}
+
+#[tokio::test]
+async fn a_waiting_import_continues_as_soon_as_its_repair_ends() {
+    for end in [
+        RepairEnd::Unavailable,
+        RepairEnd::Cancelled,
+        RepairEnd::Deferred,
+    ] {
+        repair_ends(end).await;
+    }
+}
+
+async fn repair_ends(end: RepairEnd) {
+    let missing = post("missing-obfuscated", "obfuscated", &[1; 1000], 1000);
+    let parity = fixture("par2/tests/fixtures/set.par2");
+    let index = post("surviving-index", "set.par2", &parity, 32 << 10);
+    let xml = nzb(&[
+        ("obfuscated", &missing, 1000, 1000),
+        ("set.par2", &index, parity.len(), 32 << 10),
+    ]);
+    let (_server, queue) = setup(index).await;
+    queue.enable_par2();
+    let db = queue.db();
+    // Four failed attempts put the next wait at 15 minutes.
+    let job = infinidysk_db::QueueEntry {
+        id: infinidysk_core::JobId::new(),
+        created_at: 1,
+        file_name: "input.nzb".into(),
+        job_name: "input".into(),
+        category: "tv".into(),
+        priority: 0,
+        post_processing: 0,
+        nzb_blob: infinidysk_core::BlobId::new(),
+        nzb_size: xml.len() as u64,
+        total_bytes: 1000,
+        paused: false,
+        retry_at: None,
+        attempts: 4,
+        stuck_count: 0,
+        last_error: None,
+        content_hash: None,
+    };
+    db.enqueue(&job, &blob::encode_nzb(&xml).unwrap())
+        .await
+        .unwrap();
+    assert!(queue.process_next().await);
+    let parked = db.queue().await.unwrap()[0].retry_at.unwrap();
+    assert!(parked - infinidysk_db::now_ms() > 14 * 60_000, "{end:?}");
+    assert!(!queue.process_next().await, "{end:?}: parked");
+    let repair = db
+        .par2_result(infinidysk_db::repair::Owner::Queue(job.id), false)
+        .await
+        .unwrap()
+        .unwrap();
+    let now = infinidysk_db::now_ms();
+    match end {
+        RepairEnd::Cancelled => db.cancel_par2(repair.id, now).await.unwrap(),
+        RepairEnd::Unavailable | RepairEnd::Deferred => {
+            let claimed = db.claim_par2(now).await.unwrap().unwrap();
+            assert_eq!(claimed.id, repair.id);
+            let (state, retry) = match end {
+                RepairEnd::Deferred => (4, Some(now + 6 * 3_600_000)),
+                _ => (5, None),
+            };
+            db.finish_par2(claimed.claim(), state, "result", 0, 0, now, retry, 0)
+                .await
+                .unwrap();
+        }
+    }
+    if matches!(end, RepairEnd::Deferred) {
+        assert!(
+            !queue.process_next().await,
+            "a deferred repair keeps it waiting"
+        );
+        assert!(db.history_entry(job.id).await.unwrap().is_none());
+        return;
+    }
+    assert!(queue.process_next().await, "{end:?}: due at once");
+    let failed = db.history_entry(job.id).await.unwrap().unwrap();
+    assert_eq!(failed.status, JobStatus::Failed, "{end:?}");
+    let message = failed.fail_message.unwrap();
+    assert!(
+        message.starts_with("Missing articles: "),
+        "{end:?}: {message}"
+    );
 }
 
 #[tokio::test]
@@ -3320,6 +3427,269 @@ async fn an_inspection_of_a_rejected_release_fetches_nothing() {
     assert!(queue.db().history().await.unwrap().is_empty(), "in history");
 }
 
+/// The failure of an NZB sharing articles with a release health replaced.
+const REJECTED: &str =
+    "Rejected: this NZB shares an article with a release that health recently replaced.";
+/// Parts of the clips below: enough that the default sample probes fewer than all.
+const PARTS: usize = 50;
+/// A part outside the default sample of [`PARTS`] parts.
+const UNSAMPLED: usize = 25;
+
+/// A clip of [`PARTS`] distinct 1000-byte parts posted under `prefix`, and its NZB.
+fn rejection_clip(prefix: &str, seed: u64) -> (Vec<Article>, Vec<u8>) {
+    let data = noisy_mkv(seed, PARTS * 1000);
+    let articles = post(prefix, "Clip.mkv", &data, 1000);
+    let xml = nzb(&[("Clip.mkv", &articles, data.len(), 1000)]);
+    (articles, xml)
+}
+
+/// `articles` without the part [`UNSAMPLED`], which the default sample skips.
+fn without_unsampled(articles: &[Article]) -> Vec<Article> {
+    let sampled = media::sample(PARTS, media::SAMPLE_PERCENT);
+    assert!(sampled.len() < PARTS && !sampled.contains(&UNSAMPLED));
+    [&articles[..UNSAMPLED], &articles[UNSAMPLED + 1..]].concat()
+}
+
+/// The `check_percent` the queue's saved rules hold.
+fn saved_check_percent(queue: &Queue) -> u8 {
+    let mut percent = 0;
+    queue.update_rules(|r| percent = r.check_percent);
+    percent
+}
+
+/// Health remembers the release `job` with one article no NZB below lists.
+async fn reject_name(queue: &Queue) {
+    queue
+        .db()
+        .reject_release("job", &["replaced-0@loopback"], 0, i64::MAX)
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_name_matched_nzb_checks_every_article_and_imports() {
+    let (articles, xml) = rejection_clip("name-healthy", 81);
+    let (server, queue) = setup(articles).await;
+    let db = queue.db().clone();
+    assert_eq!(saved_check_percent(&queue), media::SAMPLE_PERCENT);
+    reject_name(&queue).await;
+
+    let history = run(&queue, &db, &xml).await;
+    assert_eq!(
+        history.status,
+        JobStatus::Completed,
+        "{:?}",
+        history.fail_message
+    );
+    assert_eq!(server.stat_commands(), PARTS, "every article answered STAT");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_name_matched_nzb_missing_an_unsampled_article_fails() {
+    let (articles, xml) = rejection_clip("name-missing", 82);
+    let (_server, queue) = setup(without_unsampled(&articles)).await;
+    let db = queue.db().clone();
+    assert_eq!(saved_check_percent(&queue), media::SAMPLE_PERCENT);
+    reject_name(&queue).await;
+
+    let history = run(&queue, &db, &xml).await;
+    assert_eq!(history.status, JobStatus::Failed);
+    let reason = history.fail_message.unwrap();
+    assert!(reason.starts_with("Missing articles: "), "{reason}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_nzb_sharing_a_rejected_article_is_refused_without_a_request() {
+    let (articles, xml) = rejection_clip("articles", 83);
+    let (server, queue) = setup(articles.clone()).await;
+    let db = queue.db().clone();
+    assert_eq!(saved_check_percent(&queue), media::SAMPLE_PERCENT);
+    let submit = |file_name| Submission {
+        file_name,
+        category: "tv",
+        priority: 0,
+        post_processing: 0,
+    };
+    let refused = async |file_name| {
+        let id = queue.enqueue(&submit(file_name), &xml).await.unwrap();
+        db.history_entry(id).await.unwrap().unwrap()
+    };
+
+    // Queued before health rejected the release.
+    let id = queue.enqueue(&submit("queued.nzb"), &xml).await.unwrap();
+    db.reject_release("job", &[articles[0].message_id.as_str()], 0, i64::MAX)
+        .await
+        .unwrap();
+    // The same content sent again returns the queued job: the duplicate wins.
+    let again = queue.enqueue(&submit("queued.nzb"), &xml).await.unwrap();
+    assert_eq!(again, id, "the duplicate returns the queued job");
+    assert!(db.history().await.unwrap().is_empty(), "nothing failed yet");
+    // The worker fails it before importing.
+    assert!(queue.process_next().await);
+    let queued = db.history_entry(id).await.unwrap().unwrap();
+    // Submitted after: an article match wins over a name match, and refuses alone too.
+    for history in [queued, refused("job.nzb").await, refused("other.nzb").await] {
+        assert_eq!(
+            (history.status, history.fail_message.as_deref()),
+            (JobStatus::Failed, Some(REJECTED))
+        );
+    }
+    assert_eq!(
+        (server.stat_commands(), server.body_commands()),
+        (0, 0),
+        "nothing was asked"
+    );
+}
+
+/// Files of an NZB before the one whose first article health remembers.
+const EARLY_FILES: usize = 1000;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rejected_article_in_a_late_file_refuses_a_same_named_nzb() {
+    let posted: Vec<(String, Vec<Article>)> = (0..=EARLY_FILES)
+        .map(|i| {
+            let name = format!("f{i:04}.bin");
+            let articles = post(&format!("late{i}"), &name, &[0; 100], 1000);
+            (name, articles)
+        })
+        .collect();
+    let files: Vec<_> = posted
+        .iter()
+        .map(|(name, articles)| (name.as_str(), articles.as_slice(), 100, 1000))
+        .collect();
+    let xml = nzb(&files);
+    let (server, queue) = setup(Vec::new()).await;
+    let db = queue.db().clone();
+    let submit = |file_name| Submission {
+        file_name,
+        category: "tv",
+        priority: 0,
+        post_processing: 0,
+    };
+    let queued = queue.enqueue(&submit("job.nzb"), &xml).await.unwrap();
+    // Health remembers only the last file's first article; the name matches too.
+    let late = posted[EARLY_FILES].1[0].message_id.as_str();
+    db.reject_release("job", &[late], 0, i64::MAX)
+        .await
+        .unwrap();
+
+    let failure = inspect(&queue, &xml, None)
+        .await
+        .failure
+        .expect("health replaced this release");
+    assert_eq!(
+        (failure.kind, failure.step),
+        (import::FailureKind::Rejected, import::Step::Starting)
+    );
+    // Queued before the rejection, the worker fails it; submitted after, it is refused.
+    assert!(queue.process_next().await);
+    let refused = queue.enqueue(&submit("job.nzb"), &xml).await.unwrap();
+    for id in [queued, refused] {
+        let history = db.history_entry(id).await.unwrap().unwrap();
+        assert_eq!(
+            (history.status, history.fail_message.as_deref()),
+            (JobStatus::Failed, Some(REJECTED))
+        );
+    }
+    assert_eq!(
+        (server.stat_commands(), server.body_commands()),
+        (0, 0),
+        "nothing was asked"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_next_nzb_after_a_name_matched_import_is_sampled_again() {
+    let (matched, matched_xml) = rejection_clip("name-first", 84);
+    let (next, next_xml) = rejection_clip("name-next", 85);
+    let (server, queue) = setup([matched, without_unsampled(&next)].concat()).await;
+    let db = queue.db().clone();
+    assert_eq!(saved_check_percent(&queue), media::SAMPLE_PERCENT);
+    reject_name(&queue).await;
+
+    let history = run(&queue, &db, &matched_xml).await;
+    assert_eq!(
+        history.status,
+        JobStatus::Completed,
+        "{:?}",
+        history.fail_message
+    );
+    assert_eq!(server.stat_commands(), PARTS);
+    assert_eq!(
+        saved_check_percent(&queue),
+        media::SAMPLE_PERCENT,
+        "the full check was for that job only"
+    );
+
+    // The sample skips the part the server lacks.
+    let history = run_as(&queue, &db, "next.nzb", &next_xml).await;
+    assert_eq!(
+        history.status,
+        JobStatus::Completed,
+        "{:?}",
+        history.fail_message
+    );
+    assert_eq!(
+        server.stat_commands() - PARTS,
+        media::sample(PARTS, media::SAMPLE_PERCENT).len()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_inspection_of_a_name_matched_nzb_runs_without_a_full_check() {
+    let (articles, xml) = rejection_clip("name-inspect", 86);
+    let (server, queue) = setup(articles).await;
+    assert_eq!(saved_check_percent(&queue), media::SAMPLE_PERCENT);
+    reject_name(&queue).await;
+
+    let report = inspect(&queue, &xml, None).await;
+    assert!(report.failure.is_none(), "{:?}", report.failure);
+    assert!(report.manifest_complete);
+    assert_eq!(server.stat_commands(), 0, "no availability check");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_inner_nzb_of_a_name_matched_job_keeps_the_full_check() {
+    let (clip, release) = rejection_clip("name-inner", 87);
+    let mut articles = without_unsampled(&clip);
+    let outer = wrap("name-wrapper", &release, &mut articles);
+    let (_server, queue) = setup(articles).await;
+    let db = queue.db().clone();
+    assert_eq!(saved_check_percent(&queue), media::SAMPLE_PERCENT);
+    reject_name(&queue).await;
+
+    let history = run(&queue, &db, &outer).await;
+    assert_eq!(history.status, JobStatus::Failed);
+    let reason = history.fail_message.unwrap();
+    assert!(reason.starts_with("Missing articles: "), "{reason}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_inner_nzb_sharing_a_rejected_article_fails_the_job() {
+    let (clip, release) = rejection_clip("articles-inner", 88);
+    let mut articles = clip.clone();
+    let outer = wrap("articles-wrapper", &release, &mut articles);
+    let (server, queue) = setup(articles).await;
+    let db = queue.db().clone();
+    assert_eq!(saved_check_percent(&queue), media::SAMPLE_PERCENT);
+    queue
+        .db()
+        .reject_release("other", &[clip[0].message_id.as_str()], 0, i64::MAX)
+        .await
+        .unwrap();
+
+    let history = run(&queue, &db, &outer).await;
+    assert_eq!(
+        (history.status, history.fail_message.as_deref()),
+        (JobStatus::Failed, Some(REJECTED))
+    );
+    assert_eq!(
+        server.stat_commands(),
+        0,
+        "the inner release was not checked"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_inspection_follows_an_nzb_file_like_the_import() {
     // The inner NZB opens its archive with its own password, not the request's.
@@ -4376,4 +4746,98 @@ async fn inner_nzb_wrapper_ignores_disguised_par2() {
         published(&db).await,
         vec![("Video.Clip.mkv".to_owned(), 4000)]
     );
+}
+
+type Results = Arc<Mutex<Vec<(infinidysk_core::JobId, JobStatus)>>>;
+
+/// A queue whose import observer records every call, in order.
+fn observed(queue: Queue) -> (Queue, Results) {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let queue = queue.with_import_observer({
+        let seen = Arc::clone(&seen);
+        move |job, status| seen.lock().unwrap().push((job, status))
+    });
+    (queue, seen)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_import_observer_hears_each_committed_result_once() {
+    let media = mkv(40_000, 3);
+    let good = post("observed", "a.mkv", &media, 16 << 10);
+    let good_xml = nzb(&[("a.mkv", &good, media.len(), 16 << 10)]);
+    let packed = fixture("archive/tests/fixtures/7Zip.LZMA.7z");
+    let compressed = post("observed-compressed", "source.7z", &packed, 7000);
+    let compressed_xml = nzb(&[("source.7z", &compressed, packed.len(), 7000)]);
+    let server = LoopbackServer::start(good.into_iter().chain(compressed))
+        .await
+        .unwrap();
+    let (queue, seen) = observed(queue_on(&[&server]).await);
+    let submit = |file_name| Submission {
+        file_name,
+        category: "tv",
+        priority: 0,
+        post_processing: 0,
+    };
+
+    let Err(infinidysk_queue::service::Error::Invalid { job: refused, .. }) =
+        queue.enqueue(&submit("broken.nzb"), b"not an nzb").await
+    else {
+        panic!("an invalid NZB is refused");
+    };
+    let id = queue.enqueue(&submit("good.nzb"), &good_xml).await.unwrap();
+    let again = queue.enqueue(&submit("good.nzb"), &good_xml).await.unwrap();
+    assert_eq!(again, id, "the duplicate returns the queued job");
+    assert_eq!(*seen.lock().unwrap(), [(refused, JobStatus::Failed)]);
+
+    assert!(queue.process_next().await);
+    let failing = queue
+        .enqueue(&submit("compressed.nzb"), &compressed_xml)
+        .await
+        .unwrap();
+    assert!(queue.process_next().await);
+    assert!(!queue.process_next().await);
+
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [
+            (refused, JobStatus::Failed),
+            (id, JobStatus::Completed),
+            (failing, JobStatus::Failed),
+        ]
+    );
+    let db = queue.db();
+    assert_eq!(
+        db.history_entry(id).await.unwrap().unwrap().status,
+        JobStatus::Completed
+    );
+    assert_eq!(
+        db.history_entry(failing).await.unwrap().unwrap().status,
+        JobStatus::Failed
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_import_observer_is_not_told_of_a_retry() {
+    let media = mkv(40_000, 5);
+    let articles = post("observed-retry", "a.mkv", &media, 16 << 10);
+    let xml = nzb(&[("a.mkv", &articles, media.len(), 16 << 10)]);
+    let server = LoopbackServer::start(articles).await.unwrap();
+    let (queue, seen) = observed(queue_on(&[&server]).await);
+    server.refuse().await;
+    let job = Submission {
+        file_name: "job.nzb",
+        category: "tv",
+        priority: 0,
+        post_processing: 0,
+    };
+    let id = queue.enqueue(&job, &xml).await.unwrap();
+
+    assert!(queue.process_next().await);
+
+    let queued = queue.db().queue().await.unwrap();
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].id, id);
+    assert!(queued[0].retry_at.is_some(), "the job waits to retry");
+    assert!(queue.db().history_entry(id).await.unwrap().is_none());
+    assert!(seen.lock().unwrap().is_empty());
 }

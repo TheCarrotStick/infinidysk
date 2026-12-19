@@ -19,8 +19,8 @@ use infinidysk_health::{
     Arr, Health, Profile, Settings as HealthSettings, UnownedAction, Unverified,
 };
 use infinidysk_nntp::{
-    Articles, Bandwidth, Client, Credentials, Endpoint, Pool, PoolConfig, Provider, ProviderRoute,
-    Proxy, TlsMode, Workload,
+    Articles, Bandwidth, Client, Credentials, Endpoint, IoRuntime, IoRuntimeConfig, Pool,
+    PoolConfig, PrimaryHooks, Provider, ProviderRoute, Proxy, TlsMode, Workload,
 };
 use infinidysk_queue::Queue;
 use infinidysk_queue::import::{self, Output, Verifier};
@@ -39,6 +39,7 @@ use crate::arr::{Discovery, Probe};
 use crate::auth::{self, Auth};
 use crate::config::{self, ConfigStore, Settings, Tuning};
 use crate::metrics::{Metrics, Sources};
+use crate::notifications::Notifications;
 use crate::quota::Quotas;
 use crate::sab::{self, Sab};
 use crate::ui;
@@ -389,8 +390,9 @@ pub struct DatabaseUnreachable(String);
 /// 11. The task that saves read times, then metrics.
 /// 12. The counter of C# STRM key uses, `WebDAV`, the live settings, the admin account,
 ///     the SAB API, the Arr client.
-/// 13. Cleanup, the library, repairs (an experiment), backups, maintenance, Arr
-///     discovery, the update check, the PostgreSQL migration worker.
+/// 13. Cleanup, the library, repairs (an experiment), the repair bucket connection (an
+///     experiment; it does not wait for the bucket), backups, maintenance, Arr discovery,
+///     the update check, the PostgreSQL migration worker.
 /// 14. The admin API and the routes, then the HTTP server.
 ///
 /// # Stop order
@@ -442,6 +444,22 @@ pub async fn serve_with(
     cancel: CancellationToken,
     ready: impl FnOnce() + Send,
 ) -> anyhow::Result<Exit> {
+    Box::pin(serve_with_primary(
+        listener, boot, vars, cancel, ready, None,
+    ))
+    .await
+}
+
+/// [`serve_with`], attaching `primary` so the process's single-threaded Tokio runtime acts
+/// as shard 0 of [`IoRuntime`] and spills overflow NNTP shards only under saturation.
+pub async fn serve_with_primary(
+    listener: TcpListener,
+    boot: &Boot,
+    vars: impl IntoIterator<Item = (String, String)>,
+    cancel: CancellationToken,
+    ready: impl FnOnce() + Send,
+    primary: Option<PrimaryHooks>,
+) -> anyhow::Result<Exit> {
     #[cfg(debug_assertions)]
     crate::update::hooks::start().await?;
     let vars: Vec<(String, String)> = vars.into_iter().collect();
@@ -471,7 +489,7 @@ pub async fn serve_with(
         client,
         repairs,
         warm_task,
-    } = start_providers(&db, &settings, boot, &cancel).await?;
+    } = start_providers(&db, &settings, boot, &cancel, primary.as_ref()).await?;
     let optimize_task = spawn_optimize(db.clone(), cancel.clone());
     let now = infinidysk_db::now_ms();
     // `cache_pins` skips expired rows and the pin monitor purges them later.
@@ -480,7 +498,18 @@ pub async fn serve_with(
     }
     let pin_rows = db.cache_pins(now).await?;
     let cache = build_cache(&tuning, &client, !pin_rows.is_empty()).await;
-    let queue = Arc::new(Queue::new(db.clone(), Arc::clone(&client)));
+    let notifications = Arc::new(Notifications::new(cancel.clone()));
+    notifications.configure(&settings.notification_destinations);
+    let queue_events = Arc::clone(&notifications);
+    let queue = Arc::new(
+        Queue::new(db.clone(), Arc::clone(&client)).with_import_observer(move |job, status| {
+            let event = match status {
+                infinidysk_db::JobStatus::Failed => config::NotificationEvent::ImportFailed,
+                infinidysk_db::JobStatus::Completed => config::NotificationEvent::ImportCompleted,
+            };
+            queue_events.emit(event, job.0);
+        }),
+    );
     queue.restore().await.context("loading the queue pause")?;
     queue.set_concurrency(settings.queue.concurrency.into());
     db.set_nzb_retention_days(settings.queue.nzb_retention_days);
@@ -531,9 +560,18 @@ pub async fn serve_with(
     // before the search is sent; the hook reaches the converter and settings once they
     // are loaded below.
     let link_removal = Arc::new(crate::link_removal::Hook::default());
+    let health_events = Arc::clone(&notifications);
     let health = Health::new(db.clone(), Arc::clone(&client), arr_rx, health_rx)
         .context("setting up health checks")?
         .with_link_removal(link_removal.remover())
+        .with_action_observer(move |item, actionable| {
+            let event = if actionable {
+                config::NotificationEvent::ActionNeeded
+            } else {
+                config::NotificationEvent::HealthRecovered
+            };
+            health_events.emit(event, item.0);
+        })
         .with_category_owner(move |arr, folder| categories.owns_folder(arr, folder));
     let (health, busy) = gate_health(health, &queue, &vfs, analyzes, boot);
     let health_task = {
@@ -611,6 +649,7 @@ pub async fn serve_with(
     let metrics = Arc::new(Metrics::new(
         &boot.metrics_path,
         Sources {
+            notifications: Arc::clone(&notifications),
             client: Arc::clone(&client),
             vfs: Arc::clone(&vfs),
             queue: Arc::clone(&queue),
@@ -641,6 +680,7 @@ pub async fn serve_with(
     });
     let updates = Arc::new(crate::update::Updates::new(settings.update.check));
     let live = Live {
+        notifications,
         updates: Arc::clone(&updates),
         client: Arc::clone(&client),
         dav: Arc::clone(&dav),
@@ -651,7 +691,7 @@ pub async fn serve_with(
             providers: settings.providers.clone(),
             route: settings.network.provider_proxy.route().cloned(),
             proxy,
-            generation: watch::Sender::new(0),
+            limit: download_limit(&settings),
             performance: settings.performance.clone(),
         })),
         quotas,
@@ -709,6 +749,28 @@ pub async fn serve_with(
     } else {
         None
     };
+    // Rereads the bound bucket marker in the background; independent of `par2-repair`.
+    repairs
+        .bucket()
+        .start(&settings.par2_bucket, cancel.clone());
+    // Uploads, then idle trim of verified local copies; neither needs `par2-repair`.
+    let bucket_task = infinidysk_core::experiment(crate::repair::bucket::EXPERIMENT).then(|| {
+        let copies = crate::repair::bucket::copy::follow(
+            Arc::clone(&repairs),
+            repairs.bucket_changes(),
+            cancel.clone(),
+        );
+        let trim = crate::repair::bucket::idle::follow(
+            Arc::clone(&repairs),
+            Arc::clone(&vfs),
+            repairs.bucket_changes(),
+            cancel.clone(),
+            crate::repair::bucket::trim::Room::STORE,
+        );
+        tokio::spawn(async move {
+            tokio::join!(copies, trim);
+        })
+    });
     let restart = Arc::new(AtomicBool::new(false));
     let backups = Arc::new(
         crate::backup::Backups::new(crate::backup::Parts {
@@ -728,6 +790,9 @@ pub async fn serve_with(
         .await,
     );
     let maintenance = crate::maintenance::Maintenance::load(crate::maintenance::Parts {
+        repairs: Arc::clone(&repairs),
+        client: Arc::clone(&client),
+        health: Arc::clone(&health),
         db: db.clone(),
         vfs: Arc::clone(&vfs),
         handoff,
@@ -799,6 +864,7 @@ pub async fn serve_with(
     let app = routes(sab, healthcheck, admin, auth, dav, webdav_stop.clone()).await;
     // Before routing, so probe calls reach the SAB route.
     let app = axum::middleware::map_request(probe_path).layer(app);
+    let app = axum::middleware::map_request(crate::listener::refuse_http2).layer(app);
 
     if !fuse {
         unread
@@ -846,6 +912,10 @@ pub async fn serve_with(
             reason = "repair finalization is still pending",
             "repair will reconcile after restart"
         );
+    }
+    if let Some(task) = bucket_task {
+        task.abort();
+        let _ = task.await;
     }
     pin_task.abort();
     worker.abort();
@@ -1011,7 +1081,7 @@ async fn load_settings(
     db: &Db,
     overrides: &[config::Override],
     default_cache_dir: &str,
-) -> anyhow::Result<(ConfigStore, Settings, Tuning)> {
+) -> anyhow::Result<(ConfigStore, Box<Settings>, Tuning)> {
     let mut store =
         ConfigStore::load_overrides(db.clone(), overrides, default_cache_dir.to_owned())
             .await
@@ -1021,7 +1091,8 @@ async fn load_settings(
         .await
         .context("storing generated secrets")?;
     crate::maintenance::schedule_dead_links(db, &mut store).await;
-    let settings = store.settings().clone();
+    // Keep the startup snapshot out of the server future as settings grow.
+    let settings = Box::new(store.settings().clone());
     infinidysk_core::enable_experiments(&settings.experiments);
     let tuning = effective_tuning(&settings.performance, default_cache_dir);
     Ok((store, settings, tuning))
@@ -1047,6 +1118,7 @@ async fn start_providers(
     settings: &Settings,
     boot: &Boot,
     cancel: &CancellationToken,
+    primary: Option<&PrimaryHooks>,
 ) -> anyhow::Result<Providers> {
     let quotas = Arc::new(
         Quotas::load(db.clone())
@@ -1062,12 +1134,28 @@ async fn start_providers(
     let bandwidth = Arc::new(Bandwidth::new(download_limit(settings)));
     let proxy = provider_proxy(&settings.network.provider_proxy)
         .context("configuring the provider proxy")?;
-    let client = Arc::new(Client::new(providers(
-        &settings.providers,
-        &proxy,
-        &quotas,
-        &bandwidth,
-    )?));
+    let config = IoRuntimeConfig::default();
+    let (io_runtime, mode) = match primary {
+        Some(hooks) => (
+            IoRuntime::with_primary(hooks, tokio::runtime::Handle::current(), config)
+                .context("starting the co-located NNTP I/O runtime")?,
+            "primary-overflow",
+        ),
+        None => (
+            IoRuntime::new(config).context("starting the dedicated NNTP I/O runtime")?,
+            "dedicated-shards",
+        ),
+    };
+    info!(
+        mode,
+        min_shards = config.min_shards,
+        max_shards = config.max_shards,
+        "started NNTP I/O runtime"
+    );
+    let client = Arc::new(Client::with_io_runtime(
+        providers(&settings.providers, &proxy, &quotas, &bandwidth)?,
+        Some(Arc::new(io_runtime)),
+    ));
     let repairs = crate::repair::install(&client, db.clone(), boot.config_dir.join("repairs"));
     repairs
         .restore_embedded()
@@ -1459,6 +1547,7 @@ impl Verifier for FirstCheck {
 
 /// Settings a save applies without a restart.
 pub struct Live {
+    pub(crate) notifications: Arc<Notifications>,
     /// The check for a newer release follows `update.check`.
     updates: Arc<crate::update::Updates>,
     client: Arc<Client>,
@@ -1494,60 +1583,86 @@ struct Applied {
     /// The proxy settings while the proxy is on.
     route: Option<config::ProviderProxy>,
     proxy: ProviderRoute,
-    /// Counts route changes, so a measurement taken on an older route is never saved,
-    /// even when the route changed back since.
-    generation: watch::Sender<u64>,
+    /// The download limit in bytes per second.
+    limit: Option<u64>,
     performance: config::Performance,
+}
+
+impl Applied {
+    /// Applies provider, route, quota and download limit edits; returns whether the pools
+    /// changed. Any of these edits first counts a new [`Quotas::invalidate`] generation,
+    /// while `self` is locked, so a provider test sees it before the edit takes effect.
+    /// Quota and limit edits keep the pools and their warm connections. Other provider
+    /// edits replace the pools; a new route also closes the old ones.
+    fn apply(
+        &mut self,
+        settings: &Settings,
+        client: &Client,
+        quotas: &Quotas,
+        bandwidth: &Arc<Bandwidth>,
+    ) -> anyhow::Result<bool> {
+        let route = settings.network.provider_proxy.route();
+        let new_route = self.route.as_ref() != route;
+        let limit = download_limit(settings);
+        if new_route || self.providers != settings.providers || self.limit != limit {
+            quotas.invalidate();
+        }
+        quotas.configure(&settings.providers);
+        bandwidth.set_limit(limit);
+        self.limit = limit;
+        // Quota edits apply through the shared usage counters, without new pools.
+        let pools = |providers: &[config::Provider]| -> Vec<config::Provider> {
+            providers
+                .iter()
+                .map(|p| config::Provider {
+                    quota: None,
+                    ..p.clone()
+                })
+                .collect()
+        };
+        if !new_route && pools(&self.providers) == pools(&settings.providers) {
+            self.providers.clone_from(&settings.providers);
+            return Ok(false);
+        }
+        let proxy = if new_route {
+            provider_proxy(&settings.network.provider_proxy)
+                .context("configuring the provider proxy")?
+        } else {
+            self.proxy.clone()
+        };
+        let next = providers(&settings.providers, &proxy, quotas, bandwidth)?;
+        // Retire old pools on every rebuild so idle sockets close immediately,
+        // queued admission waiters move to `next`, and in-flight sockets stay
+        // counted against each provider's shared connection limit until they quit.
+        client.retire(next);
+        if new_route {
+            // Nothing connects the old way after this.
+            self.proxy.retire();
+            info!(
+                proxy = route.is_some(),
+                "provider connections take the new route"
+            );
+        }
+        self.providers.clone_from(&settings.providers);
+        self.route = route.cloned();
+        self.proxy = proxy;
+        Ok(true)
+    }
 }
 
 impl Live {
     pub async fn apply(&self, settings: &Settings) -> anyhow::Result<()> {
+        self.notifications
+            .configure(&settings.notification_destinations);
         self.updates.set_check(settings.update.check);
-        self.quotas.configure(&settings.providers);
-        self.bandwidth.set_limit(download_limit(settings));
-        {
-            // Quota edits apply through the shared usage counters, without new pools.
-            let pools = |providers: &[config::Provider]| -> Vec<config::Provider> {
-                providers
-                    .iter()
-                    .map(|p| config::Provider {
-                        quota: None,
-                        ..p.clone()
-                    })
-                    .collect()
-            };
-            let mut applied = self.applied.lock().unwrap_or_else(PoisonError::into_inner);
-            let route = settings.network.provider_proxy.route();
-            let new_route = applied.route.as_ref() != route;
-            if new_route || pools(&applied.providers) != pools(&settings.providers) {
-                let proxy = if new_route {
-                    provider_proxy(&settings.network.provider_proxy)
-                        .context("configuring the provider proxy")?
-                } else {
-                    applied.proxy.clone()
-                };
-                let next = providers(&settings.providers, &proxy, &self.quotas, &self.bandwidth)?;
-                if new_route {
-                    // Nothing connects the old way after this.
-                    self.client.retire(next);
-                    applied.proxy.retire();
-                    applied
-                        .generation
-                        .send_modify(|generation| *generation += 1);
-                    info!(
-                        proxy = route.is_some(),
-                        "provider connections take the new route"
-                    );
-                } else {
-                    self.client.replace(next);
-                }
-                applied.providers.clone_from(&settings.providers);
-                applied.route = route.cloned();
-                applied.proxy = proxy;
-                drop(applied);
-                let client = Arc::clone(&self.client);
-                tokio::spawn(async move { client.warm().await });
-            }
+        let rebuilt = self
+            .applied
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .apply(settings, &self.client, &self.quotas, &self.bandwidth)?;
+        if rebuilt {
+            let client = Arc::clone(&self.client);
+            tokio::spawn(async move { client.warm_after_retire().await });
         }
         {
             // Replaced STRM keys and C#'s earlier form are the library converter's.
@@ -1622,19 +1737,23 @@ impl Live {
         &self.cache
     }
 
-    /// The route provider connections take now, and its generation.
+    /// The route provider connections take now, and the provider generation. Read
+    /// together under the lock every provider, route, quota and limit edit holds, so
+    /// the route is the one of that generation. The generation also counts usage
+    /// resets; see [`Quotas::invalidate`].
     pub(crate) fn route(&self) -> (u64, ProviderRoute) {
         let applied = self.applied.lock().unwrap_or_else(PoisonError::into_inner);
-        (*applied.generation.borrow(), applied.proxy.clone())
+        (self.quotas.generation(), applied.proxy.clone())
     }
 
-    /// Follows the route generation; see [`Self::route`].
-    pub(crate) fn route_changes(&self) -> watch::Receiver<u64> {
-        self.applied
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .generation
-            .subscribe()
+    /// Follows the provider generation; see [`Self::route`].
+    pub(crate) fn provider_changes(&self) -> watch::Receiver<u64> {
+        self.quotas.changes()
+    }
+
+    /// One download limit for playback and all provider tests, including detached pools.
+    pub(crate) const fn bandwidth(&self) -> &Arc<Bandwidth> {
+        &self.bandwidth
     }
 
     pub fn quotas(&self) -> &Quotas {
@@ -1795,7 +1914,7 @@ pub(crate) fn providers(
 }
 
 /// BODY requests in flight per connection; a `pipe<N>` experiment overrides it.
-fn pipeline_depth(p: &config::Provider) -> usize {
+pub(crate) fn pipeline_depth(p: &config::Provider) -> usize {
     infinidysk_core::experiments()
         .iter()
         .find_map(|e| e.strip_prefix("pipe")?.parse().ok())
@@ -1865,6 +1984,112 @@ mod tests {
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
         }
+    }
+
+    #[tokio::test]
+    async fn provider_edits_count_a_generation_and_only_real_edits_replace_pools() {
+        let corpus = infinidysk_testkit::Corpus::generate(1025, 1, 100_000);
+        let server = infinidysk_testkit::LoopbackServer::start(corpus.articles.clone())
+            .await
+            .expect("the loopback server starts");
+        let db = Db::connect("sqlite::memory:").await.expect("connect");
+        let quotas = Quotas::load(db).await.expect("load");
+        let bandwidth = Arc::new(Bandwidth::new(None));
+        let id = uuid::Uuid::now_v7();
+        let mut settings = Settings {
+            providers: vec![config::Provider {
+                id,
+                hostname: "127.0.0.1".to_owned(),
+                port: server.addr().port(),
+                tls: false,
+                username: "user".to_owned(),
+                password: config::Secret("pass".to_owned()),
+                max_connections: 2,
+                pipeline_depth: 1,
+                enabled: true,
+                ..config::Provider::default()
+            }],
+            ..Settings::default()
+        };
+        quotas.configure(&settings.providers);
+        let client = Client::new(
+            providers(
+                &settings.providers,
+                &ProviderRoute::default(),
+                &quotas,
+                &bandwidth,
+            )
+            .expect("loopback providers"),
+        );
+        let mut applied = Applied {
+            providers: settings.providers.clone(),
+            route: None,
+            proxy: ProviderRoute::default(),
+            limit: None,
+            performance: settings.performance.clone(),
+        };
+        let mut apply = |settings: &Settings| {
+            applied
+                .apply(settings, &client, &quotas, &bandwidth)
+                .expect("applies")
+        };
+        let changes = quotas.changes();
+        let start = *changes.borrow();
+        client.warm().await;
+        let logins = server.logins();
+        assert!(logins > 0, "the warm floor logged in");
+
+        // Downloading, the same settings again and an unrelated edit count nothing.
+        client
+            .body(
+                &corpus.articles[0].message_id,
+                infinidysk_nntp::Workload::Stream,
+                None,
+            )
+            .await
+            .expect("the article downloads");
+        assert!(quotas.usage(id).used() > 0);
+        assert!(!apply(&settings));
+        settings.webdav.user = "someone-else".to_owned();
+        assert!(!apply(&settings));
+        assert_eq!(*changes.borrow(), start);
+
+        // Quota and download limit edits count, and keep the warm pool.
+        settings.providers[0].quota = Some(config::Quota {
+            gb: 1,
+            period: config::QuotaPeriod::Block,
+            reset_day: 1,
+        });
+        assert!(!apply(&settings));
+        assert_eq!(quotas.usage(id).cap(), Some(1_000_000_000));
+        assert_eq!(*changes.borrow(), start + 1);
+        settings.network.download_limit_mb_per_s = Some(50);
+        assert!(!apply(&settings));
+        assert_eq!(*changes.borrow(), start + 2);
+        assert!(!apply(&settings));
+        assert_eq!(*changes.borrow(), start + 2);
+        client.warm().await;
+        assert_eq!(server.logins(), logins, "the same pool stays warm");
+
+        // A real provider edit replaces the pool, which logs in anew.
+        settings.providers[0].max_connections = 3;
+        assert!(apply(&settings));
+        assert_eq!(*changes.borrow(), start + 3);
+        client.warm().await;
+        assert!(server.logins() > logins, "the new pool logs in");
+
+        // A proxy turned on and off again leaves a newer generation than before either.
+        let before = *changes.borrow();
+        settings.network.provider_proxy = config::ProviderProxy {
+            enabled: true,
+            host: "127.0.0.1".to_owned(),
+            port: 9,
+            ..config::ProviderProxy::default()
+        };
+        assert!(apply(&settings));
+        settings.network.provider_proxy.enabled = false;
+        assert!(apply(&settings));
+        assert_eq!(*changes.borrow(), before + 2);
     }
 
     #[test]

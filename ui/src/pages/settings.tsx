@@ -20,7 +20,17 @@ import { api, body, HttpError, type Schemas } from "../api/client";
 import { useAuth } from "../auth";
 import { num, pct } from "../format";
 import type { MessageKey } from "../i18n";
-import { copyPending, copyText, MASK, notAPassword, type Settings as Doc, usePatchSettings, useRestart, useSettings } from "../settings";
+import {
+  copyPending,
+  copyText,
+  MASK,
+  notAPassword,
+  type Settings as Doc,
+  StaleSettings,
+  usePatchSettings,
+  useRestart,
+  useSettings,
+} from "../settings";
 import { LibraryPanel, PreviewDialog, type PreviewKind, previewKind, type PreviewRequest } from "../library";
 import { BackupsPanel } from "../backups";
 import { MaintenancePanel } from "../maintenance";
@@ -46,6 +56,7 @@ import { Slider } from "@/components/ui/slider";
 import { TagInput } from "@/components/ui/tag-input";
 import {
   choiceCard,
+  ConfirmDialog,
   DiscardDialog,
   Failure,
   Field,
@@ -63,6 +74,9 @@ import {
   useDiscardGuard,
 } from "../ui";
 import { ArrInstances } from "./arr";
+import { bucketGate, bucketShown } from "../par2-bucket";
+import { BucketSettings, bucketOffMessage, tested, useBucketCheck, useBucketEstimate } from "./par2-bucket";
+import { Notifications } from "./notifications";
 import { PerformanceSettings } from "./performance";
 import { Providers } from "./providers";
 
@@ -71,7 +85,7 @@ const strategies: { value: Schemas["ImportStrategy"]; title: MessageKey; blurb: 
     value: "symlinks",
     title: "settings.library.strategy.symlinks.title",
     blurb: "settings.library.strategy.symlinks.blurb",
-    switchTo: "settings.library.strategy.symlinks.switch",
+    switchTo: "settings.library.strategy.symlinks.switch_to",
   },
   {
     value: "strm",
@@ -132,6 +146,7 @@ const categories = [
   { group: "automation", slug: "imports" },
   { group: "automation", slug: "health" },
   { group: "automation", slug: "download-client" },
+  { group: "automation", slug: "notifications" },
   { group: "system", slug: "access" },
   { group: "system", slug: "network" },
   { group: "system", slug: "database" },
@@ -153,6 +168,7 @@ const categoryTitles: Record<Slug, MessageKey> = {
   imports: "settings.category.imports.title",
   health: "settings.category.health.title",
   "download-client": "settings.category.download_client.title",
+  notifications: "settings.category.notifications.title",
   access: "settings.category.access.title",
   network: "settings.category.network.title",
   database: "settings.category.database.title",
@@ -172,6 +188,7 @@ const categoryDescriptions: Record<Slug, MessageKey> = {
   imports: "settings.category.imports.description",
   health: "settings.category.health.description",
   "download-client": "settings.category.download_client.description",
+  notifications: "settings.category.notifications.description",
   access: "settings.category.access.description",
   network: "settings.category.network.description",
   database: "settings.category.database.description",
@@ -191,6 +208,7 @@ const categoryDiscards: Record<Slug, MessageKey> = {
   imports: "settings.category.imports.discard",
   health: "settings.category.health.discard",
   "download-client": "settings.category.download_client.discard",
+  notifications: "settings.category.notifications.discard",
   access: "settings.category.access.discard",
   network: "settings.category.network.discard",
   database: "settings.category.database.discard",
@@ -221,7 +239,8 @@ function CategoryNav({ current }: { current: Category }) {
         <SelectTrigger aria-label={t("settings.nav.category")} className="w-full md:hidden">
           <SelectValue />
         </SelectTrigger>
-        <SelectContent>
+        {/* Opens below the trigger from the first group, not scrolled to the current category. */}
+        <SelectContent position="popper">
           {groups.map((group) => (
             <SelectGroup key={group}>
               <SelectLabel>{t(groupLabels[group])}</SelectLabel>
@@ -317,7 +336,7 @@ function SecretField({
   };
   // The server's reason, or the browser's when the request failed, is English; this page's own messages are not.
   const reason = (e: unknown): ReactNode =>
-    e instanceof HttpError || e instanceof TypeError ? (
+    (e instanceof HttpError && e.server) || e instanceof TypeError ? (
       <span lang="en">{e.message}</span>
     ) : e instanceof Error ? (
       e.message
@@ -355,10 +374,10 @@ function SecretField({
       label={
         <>
           {label}
-          {tip && <InfoTip label={tip.about}>{tip.text}</InfoTip>}
           <Locked locked={locked} />
         </>
       }
+      aside={tip && <InfoTip label={tip.about}>{tip.text}</InfoTip>}
       hint={!stored && value && generate && !reveal ? t("settings.secret.copy_now") : hint}
       error={failed ?? error}
     >
@@ -676,6 +695,10 @@ export function Settings() {
     enabled: slug === "mount" || slug === "access",
   }).data;
   const [draft, setDraft] = useState<Doc | null>(null);
+  const bucketCheck = useBucketCheck();
+  const bucketTest = useRef<HTMLButtonElement>(null);
+  const [bucketOff, setBucketOff] = useState(false);
+  const bucketEstimate = useBucketEstimate(slug === "health" && !!settings.data && bucketShown(settings.data));
   const [preview, setPreview] = useState<PreviewRequest | null>(null);
   const [refused, setRefused] = useState<PreviewRequest | null>(null);
   // The server document the draft started from, so updates from elsewhere keep the user's edits.
@@ -691,19 +714,23 @@ export function Settings() {
     base.current = next;
   }, [settings.data]);
   const dirty = !!draft && !!settings.data && !same(draft, settings.data.settings);
-  const blocker = useBlocker(({ currentLocation, nextLocation }) => dirty && currentLocation.pathname !== nextLocation.pathname);
+  // An open notification sheet with unsaved edits. It saves on its own, so only leaving the page checks it.
+  const [sheetDirty, setSheetDirty] = useState(false);
+  const leaving = dirty || sheetDirty;
+  const blocker = useBlocker(({ currentLocation, nextLocation }) => leaving && currentLocation.pathname !== nextLocation.pathname);
   useEffect(() => {
-    if (!dirty) return;
+    if (!leaving) return;
     const warn = (e: BeforeUnloadEvent) => e.preventDefault();
     addEventListener("beforeunload", warn);
     return () => removeEventListener("beforeunload", warn);
-  }, [dirty]);
+  }, [leaving]);
 
   if (slug === "admin-api" || slug === "authentication") return <Navigate to="/settings/access" replace />;
   if (slug === "support") return <Navigate to="/system" replace />;
   if (!category) return <Navigate to={`/settings/${categories[0].slug}`} replace />;
   if (settings.isPending) return <Loading />;
-  if (settings.isError) return <Failure error={settings.error} />;
+  // A failed refresh must leave the cached settings and any open editor mounted.
+  if (!settings.data) return <Failure error={settings.error} />;
   if (!draft) return <Loading />;
 
   const view = settings.data;
@@ -737,27 +764,44 @@ export function Settings() {
   const oidc = (v: Partial<Schemas["Oidc"]>) =>
     patch("auth", { oidc: { ...draft.auth.oidc, ...v }, ...(!ssoSaved && { local_login: true }) });
   const callback = `${draft.network.public_url || window.location.origin}/auth/oidc/callback`;
-  const submit = (event: FormEvent) => {
-    event.preventDefault();
-    if (passwordOffRefusal) {
-      toast.error(passwordOffRefusal);
-      return;
-    }
+  const bucket = bucketGate(view.settings.par2_bucket, view.revision, draft.par2_bucket, tested(bucketCheck));
+  const send = () => {
     // Only what this page changed, on the revision it was read at: a stale page must not
     // revert the provider proxy or any other setting saved elsewhere.
     submitted.current = draft;
     save.mutate({ revision: view.revision, changes: changed(draft, view.settings) }, {
       onSuccess: (view) => {
         reset(view.settings);
+        // The save moved the revision, so an earlier test no longer counts.
+        bucketCheck.reset();
         toast.success(t("settings.save.done"));
       },
     });
   };
-  /** A setting's label. `tip.about` labels the tip button: "About library folders". */
-  const label = (text: string, path: string, tip?: { about: string; text: ReactNode }) => (
+  const submit = (event: FormEvent) => {
+    event.preventDefault();
+    if (passwordOffRefusal) {
+      toast.error(passwordOffRefusal);
+      return;
+    }
+    // The save bar says why; the test button is where the user fixes it.
+    if (bucket.blocked) {
+      bucketTest.current?.scrollIntoView({ block: "center" });
+      bucketTest.current?.focus({ preventScroll: true });
+      return;
+    }
+    // Eviction can change this count while the page is open. Always confirm.
+    if (bucket.turningOff) {
+      void bucketEstimate.refetch();
+      setBucketOff(true);
+      return;
+    }
+    send();
+  };
+  /** A setting's label. Its `InfoTip` goes in the field's `aside`, so the tip's name stays out of the control's name. */
+  const label = (text: string, path: string) => (
     <>
       {text}
-      {tip && <InfoTip label={tip.about}>{tip.text}</InfoTip>}
       <Locked locked={locked(path)} />
     </>
   );
@@ -789,12 +833,20 @@ export function Settings() {
   return (
     <>
       <PageHeader title={t("settings.title")} description={t("settings.description")} tab={[t(categoryTitles[category.slug]), t("settings.title")]} />
+      {settings.isError && <Failure error={settings.error} />}
       <RestartBanner required={view.restart_required} />
       <div className="grid gap-6 md:grid-cols-[12rem_1fr] md:gap-10">
         <CategoryNav current={category} />
         <div className="min-w-0">
           {category.slug === "providers" && <Providers title={t(categoryTitles[category.slug])} description={t(categoryDescriptions[category.slug])} />}
           {category.slug === "arr" && <ArrInstances title={t(categoryTitles[category.slug])} description={t(categoryDescriptions[category.slug])} />}
+          {category.slug === "notifications" && (
+            <Notifications
+              title={t(categoryTitles[category.slug])}
+              description={t(categoryDescriptions[category.slug])}
+              onDirtyChange={setSheetDirty}
+            />
+          )}
           {category.slug === "database" && <DatabasePanel title={t(categoryTitles[category.slug])} description={t(categoryDescriptions[category.slug])} />}
           <form id="settings" onSubmit={submit}>
             {category.slug === "download-client" && (
@@ -950,10 +1002,8 @@ export function Settings() {
                   )}
                 <SettingsPanel title={t("settings.library.dirs.panel")}>
                   <Field
-                    label={label(t("settings.library.dirs.label"), "imports.library_dirs", {
-                      about: t("settings.library.dirs.about"),
-                      text: t("settings.library.dirs.tip"),
-                    })}
+                    label={label(t("settings.library.dirs.label"), "imports.library_dirs")}
+                    aside={<InfoTip label={t("settings.library.dirs.about")}>{t("settings.library.dirs.tip")}</InfoTip>}
                     hint={t("settings.library.dirs.hint")}
                     error={fieldError("imports.library_dirs")}
                   >
@@ -1033,10 +1083,11 @@ export function Settings() {
                     layout="row"
                     label={
                       <span className="flex w-full justify-between">
-                        {label(t("settings.imports.concurrency"), "queue.concurrency", {
-                          about: t("settings.imports.concurrency_about"),
-                          text: t("settings.imports.concurrency_tip"),
-                        })}
+                        {/* The slider is named by its aria-label, so the tip may sit in the label here. */}
+                        <span className="flex items-center gap-2">
+                          {label(t("settings.imports.concurrency"), "queue.concurrency")}
+                          <InfoTip label={t("settings.imports.concurrency_about")}>{t("settings.imports.concurrency_tip")}</InfoTip>
+                        </span>
                         <span className="font-mono tabular-nums">{num(draft.queue.concurrency)}</span>
                       </span>
                     }
@@ -1098,10 +1149,8 @@ export function Settings() {
                   <Field
                     id="queue-retention"
                     layout="row"
-                    label={label(t("settings.imports.retention"), "queue.nzb_retention_days", {
-                      about: t("settings.imports.retention_about"),
-                      text: t("settings.imports.retention_tip"),
-                    })}
+                    label={label(t("settings.imports.retention"), "queue.nzb_retention_days")}
+                    aside={<InfoTip label={t("settings.imports.retention_about")}>{t("settings.imports.retention_tip")}</InfoTip>}
                     hint={t("settings.imports.retention_hint")}
                     error={fieldError("queue.nzb_retention_days")}
                   >
@@ -1121,10 +1170,8 @@ export function Settings() {
                 <SettingsPanel title={t("settings.imports.arr_queue")}>
                   <Toggle
                     id="queue-management"
-                    label={label(t("settings.imports.clear_stuck"), "arr.queue_management", {
-                      about: t("settings.imports.clear_stuck_about"),
-                      text: t("settings.imports.clear_stuck_tip"),
-                    })}
+                    label={label(t("settings.imports.clear_stuck"), "arr.queue_management")}
+                    aside={<InfoTip label={t("settings.imports.clear_stuck_about")}>{t("settings.imports.clear_stuck_tip")}</InfoTip>}
                     hint={t("settings.imports.clear_stuck_hint")}
                     disabled={locked("arr.queue_management")}
                     checked={draft.arr.queue_management}
@@ -1172,10 +1219,8 @@ export function Settings() {
                   </Field>
                   <Toggle
                     id="health-media"
-                    label={label(t("settings.health.media"), "health.media_probe", {
-                      about: t("settings.health.media_about"),
-                      text: t("settings.health.media_tip"),
-                    })}
+                    label={label(t("settings.health.media"), "health.media_probe")}
+                    aside={<InfoTip label={t("settings.health.media_about")}>{t("settings.health.media_tip")}</InfoTip>}
                     hint={t("settings.health.media_hint")}
                     disabled={locked("health.media_probe")}
                     checked={draft.health.media_probe}
@@ -1222,6 +1267,19 @@ export function Settings() {
                     onChange={(degraded_tolerance) => patch("health", { degraded_tolerance })}
                   />
                 </SettingsPanel>
+                {bucketShown(view) && (
+                  <BucketSettings
+                    view={view}
+                    draft={draft.par2_bucket}
+                    gate={bucket}
+                    check={bucketCheck}
+                    locked={locked}
+                    dirty={dirty}
+                    saveError={(path) => fieldError(path)}
+                    testRef={bucketTest}
+                    onChange={(value) => patch("par2_bucket", value)}
+                  />
+                )}
               </Section>
             )}
 
@@ -1245,6 +1303,7 @@ export function Settings() {
                     draft.maintenance.unread_days !== saved.maintenance.unread_days ||
                     !same(draft.maintenance.unread_categories, saved.maintenance.unread_categories)
                   }
+                  recoveryBudgetDirty={draft.maintenance.recovery_download_mb !== saved.maintenance.recovery_download_mb}
                   onChange={(maintenance) => setDraft((d) => (d ? { ...d, maintenance } : d))}
                 />
               </Section>
@@ -1528,10 +1587,8 @@ export function Settings() {
                   </Field>
                   <Field
                     id="oidc-issuer"
-                    label={label(t("settings.access.sso.issuer"), "auth.oidc.issuer", {
-                      about: t("settings.access.sso.issuer_about"),
-                      text: t("settings.access.sso.issuer_tip"),
-                    })}
+                    label={label(t("settings.access.sso.issuer"), "auth.oidc.issuer")}
+                    aside={<InfoTip label={t("settings.access.sso.issuer_about")}>{t("settings.access.sso.issuer_tip")}</InfoTip>}
                     hint={t("settings.access.sso.issuer_hint")}
                     error={fieldError("auth.oidc.issuer")}
                   >
@@ -1658,10 +1715,8 @@ export function Settings() {
                 <SettingsPanel>
                   <Field
                     id="public-url"
-                    label={label(t("settings.network.public_url"), "network.public_url", {
-                      about: t("settings.network.public_url_about"),
-                      text: t("settings.network.public_url_tip"),
-                    })}
+                    label={label(t("settings.network.public_url"), "network.public_url")}
+                    aside={<InfoTip label={t("settings.network.public_url_about")}>{t("settings.network.public_url_tip")}</InfoTip>}
                     hint={t("settings.network.public_url_hint")}
                     error={fieldError("network.public_url")}
                   >
@@ -1689,10 +1744,8 @@ export function Settings() {
                     )}
                   </Field>
                   <Field
-                    label={label(t("settings.network.proxies"), "network.trusted_proxies", {
-                      about: t("settings.network.proxies_about"),
-                      text: t("settings.network.proxies_tip"),
-                    })}
+                    label={label(t("settings.network.proxies"), "network.trusted_proxies")}
+                    aside={<InfoTip label={t("settings.network.proxies_about")}>{t("settings.network.proxies_tip")}</InfoTip>}
                     hint={<Trans i18nKey="settings.network.proxies_hint" components={{ code: <code /> }} />}
                     error={fieldError("network.trusted_proxies")}
                   >
@@ -1725,6 +1778,19 @@ export function Settings() {
         </div>
       </div>
       <PreviewDialog request={preview} onClose={() => setPreview(null)} />
+      <ConfirmDialog
+        open={bucketOff}
+        onOpenChange={setBucketOff}
+        variant="default"
+        title={t("settings.par2_bucket.off.title")}
+        message={
+          bucketEstimate.isFetching || bucketEstimate.isError
+            ? t("settings.par2_bucket.off.unknown")
+            : bucketOffMessage(t, bucketEstimate.data, false) ?? t("settings.par2_bucket.off.unknown")
+        }
+        confirm={t("settings.par2_bucket.off.confirm")}
+        onConfirm={send}
+      />
       <DiscardDialog
         open={blocker.state === "blocked"}
         description={t(categoryDiscards[category.slug])}
@@ -1737,19 +1803,22 @@ export function Settings() {
       />
 
       {(dirty || save.isError) && (
-        <div className="bg-background/90 sticky bottom-0 -mx-4 mt-8 flex items-center justify-end gap-2 border-t px-4 py-3 backdrop-blur lg:-mx-8 lg:px-8">
+        // On phones the message takes its own row above the buttons, instead of a narrow column beside them.
+        <div className="bg-background/90 sticky bottom-0 -mx-4 mt-8 flex flex-wrap items-center justify-end gap-2 border-t px-4 py-3 backdrop-blur lg:-mx-8 lg:px-8">
           {save.isError || (refused && dirty) ? (
-            <p role="alert" className="text-destructive mr-auto flex items-start gap-2">
+            <p role="alert" className="text-destructive flex min-w-0 basis-full items-start gap-2 break-words sm:basis-0 sm:grow">
               <CircleAlert className="mt-0.5 size-4 shrink-0" />
               {save.isError ? (
-                // A 409 carries this page's own translated message; any other failure is server or browser text.
-                <span lang={save.error instanceof HttpError && save.error.status === 409 ? undefined : "en"}>{save.error.message}</span>
+                // A stale page gets this page's own translated message; any other failure is server or browser text.
+                <span lang={save.error instanceof StaleSettings ? undefined : "en"}>{save.error.message}</span>
               ) : (
                 t(refusedMessages[previewKind(refused!)])
               )}
             </p>
           ) : (
-            <span className="text-muted-foreground mr-auto">{t("settings.save.unsaved")}</span>
+            <span className="text-muted-foreground basis-full sm:basis-0 sm:grow">
+              {bucket.blocked ? t("settings.par2_bucket.test.needed") : t("settings.save.unsaved")}
+            </span>
           )}
           <Button
             type="button"
@@ -1758,6 +1827,8 @@ export function Settings() {
             onClick={() => {
               reset(view.settings);
               save.reset();
+              // The save bar goes away with the edits; keep focus on the category heading instead of <body>.
+              document.querySelector<HTMLElement>('main [data-slot="section-title"]')?.focus();
             }}
           >
             {t("settings.save.discard")}

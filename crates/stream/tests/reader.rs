@@ -6,13 +6,17 @@ use std::time::Duration;
 
 use infinidysk_core::trace::{Event, Step, Trace};
 use infinidysk_core::wait::{Stage, Watch};
-use infinidysk_nntp::{Client, Downloads, Endpoint, Expect, Pool, PoolConfig, Provider, TlsMode};
+use infinidysk_nntp::{
+    Client, DiagnosticRequest, DiagnosticTarget, Downloads, Endpoint, Expect, Pool, PoolConfig,
+    Provider, Reserve, TlsMode, Usage,
+};
 use infinidysk_stream::{
     Budget, Cache, CacheConfig, DiskConfig, Fault, Filler, Gaps, Layout, Report, Segment,
     SegmentReader,
 };
 use infinidysk_testkit::{Corpus, Impairment, LoopbackServer};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio_util::sync::CancellationToken;
 
 const ARTICLE_SIZE: usize = 16 * 1024;
 const MISSING: usize = 5;
@@ -490,10 +494,11 @@ async fn the_window_opens_fully_once_the_first_segment_is_read() {
 #[tokio::test]
 async fn the_window_opens_fully_when_the_reader_keeps_up_with_streaming_bodies() {
     const SIZE: usize = 256 * 1024;
-    let corpus = Corpus::generate(1025, 48, SIZE);
-    // A second per article, so every read is served from a body still arriving.
+    let corpus = Corpus::generate(1025, 96, SIZE);
+    // Slow enough that reads are served from bodies still arriving, fast enough to stream
+    // past the progressive ramp threshold in milliseconds.
     let impairment = Impairment {
-        bandwidth: Some(SIZE as u64),
+        bandwidth: Some(16 * 1024 * 1024),
         ..Impairment::default()
     };
     let server = LoopbackServer::start_impaired(corpus.articles.clone(), impairment)
@@ -501,11 +506,25 @@ async fn the_window_opens_fully_when_the_reader_keeps_up_with_streaming_bodies()
         .unwrap();
     let (client, layout) = setup(&corpus, &server);
     let trace = Arc::new(Trace::new(10_000));
-    let mut reader = SegmentReader::new(client, layout, 32).with_trace(Arc::clone(&trace));
+    let mut reader = SegmentReader::new(client, layout, 48).with_trace(Arc::clone(&trace));
     reader.read_exact(&mut [0; 10]).await.unwrap();
     reader.seek(SeekFrom::Start(SIZE as u64)).await.unwrap();
     reader.read_exact(&mut [0; 10]).await.unwrap();
-    assert_eq!(last_queued(&trace), 32, "segment 1 plus a full window");
+    // Forward skip must not inflate consumed bytes: 8.0 MB / 256 KiB = 31 segments ahead of 1.
+    assert_eq!(
+        last_queued(&trace),
+        31,
+        "forward skip stays at initial byte floor"
+    );
+
+    // Once delivered bytes cross 5.1 MB (2.5x = 12.75 MB >= 48 * 256 KiB), full prefetch opens.
+    let mut streamed = vec![0; 21 * SIZE];
+    reader.read_exact(&mut streamed).await.unwrap();
+    assert!(
+        last_queued(&trace) >= 22 + 47,
+        "streaming past the ramp threshold opens the full 48-segment window: {}",
+        last_queued(&trace)
+    );
 }
 
 #[tokio::test]
@@ -598,7 +617,21 @@ async fn playback_does_not_join_analysis_waiting_for_a_maintenance_lease() {
         .unwrap();
     let (client, layout) = setup(&corpus, &server);
     let cache = Arc::new(Cache::new(true, ARTICLE_SIZE as u64 * 64));
-    let lease = client.exclusive("", Duration::from_secs(5)).await.unwrap();
+    let lease = client
+        .diagnose(DiagnosticRequest {
+            target: DiagnosticTarget::Enabled {
+                key: "p0".to_owned(),
+                reserve: Reserve::Primary,
+            },
+            siblings: Vec::new(),
+            depth: 1,
+            meter: Arc::new(Usage::default()),
+            uncapped: false,
+            wait: Duration::from_secs(5),
+            cancel: CancellationToken::new(),
+        })
+        .await
+        .unwrap();
     let mut analysis = SegmentReader::new(Arc::clone(&client), Arc::clone(&layout), 1)
         .with_cache(Arc::clone(&cache))
         .with_strict();
@@ -704,6 +737,66 @@ async fn a_prefetch_that_failed_while_the_reader_paused_is_fetched_again() {
     paused_until_failed(&server, id).await;
     assert!(reader.read_to_end(&mut Vec::new()).await.is_err());
     assert_eq!(server.stalled(id), 2);
+}
+
+#[tokio::test]
+async fn whole_articles_keeps_partial_off_after_failed_prefetch() {
+    let corpus = Corpus::generate(1025, 4, ARTICLE_SIZE);
+    let server = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+    // Shorter than the hedge delay, so the head is fetched again on demand, not hedged.
+    let (client, layout) = setup_timed(&corpus, &[&server], Duration::from_millis(200));
+    let cache = Arc::new(Cache::new(true, 64 * ARTICLE_SIZE as u64));
+    let id = &corpus.articles[2].message_id;
+
+    server.stall_article(id, 1, Duration::from_secs(2));
+    let trace = Arc::new(Trace::new(1024));
+    let mut reader = SegmentReader::new(client, layout, 8)
+        .with_cache(cache)
+        .with_whole_articles()
+        .with_trace(Arc::clone(&trace));
+    let mut all = vec![0; 2 * ARTICLE_SIZE];
+    reader.read_exact(&mut all).await.unwrap();
+    paused_until_failed(&server, id).await;
+
+    // Hold the demand retry's `=yend` trailer after all data lines are sent: if
+    // `refetch_head` re-armed partial streaming, the small read below would return early.
+    let (arrived, release) = server.hold_trailer(id);
+    let mut chunk = vec![0; 1024];
+    {
+        let mut read = std::pin::pin!(reader.read(&mut chunk));
+        tokio::select! {
+            result = &mut read => panic!("read returned before trailer was released: {result:?}"),
+            arrived = tokio::time::timeout(Duration::from_secs(5), arrived) => {
+                arrived.expect("refetch_head sent data lines").unwrap();
+            }
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut read)
+                .await
+                .is_err(),
+            "whole_articles must wait for the trailer after refetch_head"
+        );
+        let _ = release.send(());
+        let n = tokio::time::timeout(Duration::from_secs(5), read)
+            .await
+            .expect("read finishes once trailer is released")
+            .unwrap();
+        assert!(n > 0);
+        all.extend_from_slice(&chunk[..n]);
+    }
+    reader.read_to_end(&mut all).await.unwrap();
+    assert_eq!(all, corpus.data);
+    assert_eq!(server.stalled(id), 1);
+    assert!(
+        !trace
+            .records()
+            .0
+            .iter()
+            .any(|record| matches!(record.event, Event::Partial { .. })),
+        "whole_articles must not emit Event::Partial"
+    );
 }
 
 /// Waits until `id`'s stalled request has timed out.
@@ -1370,6 +1463,48 @@ async fn a_damaged_local_repair_falls_back_to_providers_and_reports_only_when_th
     }
 }
 
+#[tokio::test]
+async fn a_repair_storage_outage_serves_providers_and_never_fills_or_reports_a_hole() {
+    let corpus = Corpus::generate(1025, 12, ARTICLE_SIZE);
+    for provider_has_it in [true, false] {
+        let served = corpus
+            .articles
+            .iter()
+            .enumerate()
+            .filter_map(|(i, a)| (provider_has_it || i != MISSING).then_some(a.clone()));
+        let server = LoopbackServer::start(served).await.unwrap();
+        let (client, layout) = setup(&corpus, &server);
+        let repaired = corpus.articles[MISSING].message_id.clone();
+        client.set_repairs(Box::new(move |id| {
+            if !matches!(id, infinidysk_nntp::RepairKey::Article(id) if id == repaired) {
+                return None;
+            }
+            Some(Box::pin(async {
+                Err(infinidysk_nntp::Error::RepairUnavailable)
+            }))
+        }));
+        // A known hole would normally play as filler without asking anyone.
+        let gaps = Arc::new(Gaps::default());
+        gaps.refresh([MISSING].into_iter().collect(), true);
+        let reported = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&reported);
+        let mut reader = SegmentReader::new(client, layout, 3)
+            .with_gaps(gaps)
+            .with_report(Arc::new(move |index, _| seen.lock().unwrap().push(index)));
+        let mut bytes = Vec::new();
+        let result = reader.read_to_end(&mut bytes).await;
+        if provider_has_it {
+            result.unwrap();
+            assert_eq!(bytes, corpus.data, "the provider's copy serves the article");
+        } else {
+            let error = result.unwrap_err();
+            assert_eq!(error.to_string(), "repair storage is unavailable");
+            assert_eq!(bytes, &corpus.data[..MISSING * ARTICLE_SIZE], "no filler");
+        }
+        assert!(reported.lock().unwrap().is_empty(), "no hole is reported");
+    }
+}
+
 /// A body to keep in a cache, posted at `offset` and announcing its own length.
 fn kept(offset: u64, data: bytes::Bytes) -> infinidysk_nntp::Body {
     infinidysk_nntp::Body {
@@ -1444,6 +1579,45 @@ async fn a_retry_never_mixes_its_bytes_with_a_failed_copy_already_read() {
             assert_eq!([&head[..n], &rest[..]].concat(), corpus.data);
         }
     }
+}
+
+#[tokio::test]
+async fn whole_articles_waits_for_verified_copy_on_slow_crc_failure() {
+    const SIZE: usize = 256 * 1024;
+    let corpus = Corpus::generate(1025, 1, SIZE);
+    let key = b"pcrc32=";
+    let wire = &corpus.articles[0].wire;
+    let at = wire.windows(key.len()).rposition(|w| w == key).unwrap() + key.len();
+    let good = String::from_utf8(wire[at..at + 8].to_vec()).unwrap();
+    let other = Corpus::generate(7, 1, SIZE).articles[0].wire.clone();
+    let mut first = corpus.articles.clone();
+    first[0].wire = with_crc(&other, &good);
+    let slow = Impairment {
+        bandwidth: Some(SIZE as u64),
+        ..Impairment::default()
+    };
+    let a = LoopbackServer::start_impaired(first, slow).await.unwrap();
+    let b = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+    let (client, layout) = setup_on(&corpus, &[&a, &b]);
+    let trace = Arc::new(Trace::new(1024));
+    let mut reader = SegmentReader::new(client, layout, 1)
+        .with_whole_articles()
+        .with_trace(Arc::clone(&trace));
+    let mut head = vec![0; 1024];
+    reader.read_exact(&mut head).await.unwrap();
+    let mut rest = Vec::new();
+    reader.read_to_end(&mut rest).await.unwrap();
+    assert_eq!([&head[..], &rest[..]].concat(), corpus.data);
+    assert!(
+        !trace
+            .records()
+            .0
+            .iter()
+            .any(|record| matches!(record.event, Event::Partial { .. })),
+        "whole_articles must not emit Event::Partial"
+    );
 }
 
 #[tokio::test]
@@ -4016,4 +4190,254 @@ async fn stalled_same_priority_provider_demotes_for_playback_while_keeping_reten
         "demoted p0 must serve exactly the retention-gap fallback segment after p1 returns 430"
     );
     drop(holds);
+}
+
+#[tokio::test]
+async fn warm_cached_probe_fires_zero_prefetch_and_preserves_access() {
+    const SEG_SIZE: usize = 750_000;
+    let corpus = Corpus::generate(1025, 32, SEG_SIZE);
+    let server = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+    let (client, layout) = setup(&corpus, &server);
+    let cache = Arc::new(Cache::new(true, 64_000_000));
+    // Populate segments 0..8 as a warm cache prefix (like after a prior cold open).
+    for (i, article) in corpus.articles.iter().take(8).enumerate() {
+        let start = i * SEG_SIZE;
+        let data = bytes::Bytes::copy_from_slice(&corpus.data[start..start + SEG_SIZE]);
+        cache.insert(&article.message_id, &kept(0, data));
+    }
+    let trace = Arc::new(Trace::new(10_000));
+    let access_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut reader = SegmentReader::new(client, layout, 80)
+        .with_cache(Arc::clone(&cache))
+        .with_trace(Arc::clone(&trace))
+        .with_access(Arc::new({
+            let access_calls = Arc::clone(&access_calls);
+            move |_| {
+                access_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Box::pin(async { Ok(()) })
+            }
+        }));
+
+    // A 1 MB warm probe spans segment 0 and part of segment 1: zero provider traffic and
+    // zero speculative read-ahead, while still invoking the access gate on both segments.
+    let mut probe = vec![0; 1_000_000];
+    reader.read_exact(&mut probe).await.unwrap();
+    assert_eq!(probe, corpus.data[..probe.len()]);
+    let queued_after_probe: Vec<u32> = trace
+        .records()
+        .0
+        .iter()
+        .filter_map(|r| match r.event {
+            Event::Segment {
+                segment,
+                step: Step::Queued,
+                hedge: false,
+            } => Some(segment),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(queued_after_probe, vec![0, 1]);
+    assert_eq!(server.body_commands(), 0);
+    assert_eq!(
+        access_calls.load(std::sync::atomic::Ordering::Relaxed),
+        4,
+        "access gate must still run (pre-budget + fetch) for both cached segments"
+    );
+
+    // Continuing past LAZY_CACHE_BYTES (2 MB) wakes read-ahead while segments 3..8 are
+    // still cached ahead, warming network segments before the cached prefix runs dry.
+    let mut more = vec![0; 1_200_000];
+    reader.read_exact(&mut more).await.unwrap();
+    assert_eq!(more, corpus.data[1_000_000..2_200_000]);
+    assert!(
+        last_queued(&trace) >= 13,
+        "crossing LAZY_CACHE_BYTES must wake prefetch ahead of cached prefix: {}",
+        last_queued(&trace)
+    );
+}
+
+#[tokio::test]
+async fn progressive_ramp_curve_across_segment_sizes_and_seek_resets() {
+    for (seg_size, count, prefetch, expected_initial, expected_at_8mb) in [
+        // 384 KB (7z): 8.0 MB -> 21 segs; 8 MB * 2.5 = 20 MB -> 53 segs; 60 MB -> 156 segs.
+        (384_000_usize, 260_usize, 156_usize, 21_u32, 53_u32),
+        // 750 KB (rar4/rar5/remux): 8.0 MB -> 11 segs; 20 MB -> 27 segs; 60 MB -> 80 segs.
+        (750_000, 160, 80, 11, 27),
+        // 4 MB (direct-large): 16 MiB floor -> 4 segs; 20 MB -> 5 segs; 60 MB -> 15 segs.
+        (4_000_000, 32, 15, 4, 5),
+    ] {
+        let corpus = Corpus::generate(1025, count, seg_size);
+        let server = LoopbackServer::start(corpus.articles.clone())
+            .await
+            .unwrap();
+        let (client, layout) = setup(&corpus, &server);
+        let trace = Arc::new(Trace::new(100_000));
+        let mut reader = SegmentReader::new(Arc::clone(&client), Arc::clone(&layout), prefetch)
+            .with_prewarm(false)
+            .with_whole_articles()
+            .with_trace(Arc::clone(&trace));
+
+        // 1 byte read: opening window equals exact 6.5 MB byte floor (seg 0 + expected_initial).
+        reader.read_exact(&mut [0; 1]).await.unwrap();
+        assert_eq!(
+            last_queued(&trace),
+            expected_initial,
+            "seg_size={seg_size} opening wave"
+        );
+
+        // Reading 8 MB total (8_000_000 bytes) ramps smoothly to ~20 MB ahead, well below prefetch.
+        let mut buf = vec![0; 8_000_000 - 1];
+        reader.read_exact(&mut buf).await.unwrap();
+        let head_at_8mb = u32::try_from(8_000_000_usize.div_ceil(seg_size)).unwrap();
+        let max_queued_at_8mb = last_queued(&trace);
+        assert_eq!(
+            max_queued_at_8mb,
+            head_at_8mb + expected_at_8mb - 1,
+            "seg_size={seg_size} at 8 MB delivered"
+        );
+
+        // Small in-window seek (like RAR volume header skip) preserves ramped window.
+        reader.seek(SeekFrom::Current(128)).await.unwrap();
+        reader.read_exact(&mut [0; 64]).await.unwrap();
+        assert!(
+            last_queued(&trace) >= head_at_8mb + expected_at_8mb - 1,
+            "in-window seek must not collapse ramped window"
+        );
+
+        // Continuing to 24 MB delivered opens full steady-state prefetch (60 MB).
+        let mut more = vec![0; 16_000_000];
+        reader.read_exact(&mut more).await.unwrap();
+        let head_at_24mb =
+            u32::try_from((8_000_000_usize + 192 + 16_000_000).div_ceil(seg_size)).unwrap();
+        assert_eq!(
+            last_queued(&trace),
+            head_at_24mb + u32::try_from(prefetch).unwrap() - 1,
+            "seg_size={seg_size} reaches full prefetch at 24 MB"
+        );
+
+        // Out-of-window backward seek to segment 0 resets delivered-byte progress back to initial.
+        let count_before_reset = trace.records().0.len();
+        reader.seek(SeekFrom::Start(0)).await.unwrap();
+        reader.read_exact(&mut [0; 1]).await.unwrap();
+        let max_after_reset = trace.records().0[count_before_reset..]
+            .iter()
+            .filter_map(|r| match r.event {
+                Event::Segment {
+                    segment,
+                    step: Step::Queued,
+                    hedge: false,
+                } => Some(segment),
+                _ => None,
+            })
+            .max()
+            .unwrap();
+        assert_eq!(
+            max_after_reset, expected_initial,
+            "out-of-window seek must reset ramp to opening wave"
+        );
+
+        // Bounded range opens full prefetch immediately (up to range end), bypassing ramp.
+        let bounded_trace = Arc::new(Trace::new(100_000));
+        let mut bounded = SegmentReader::new(client, layout, prefetch)
+            .with_prewarm(false)
+            .with_whole_articles()
+            .with_trace(Arc::clone(&bounded_trace));
+        bounded.set_end((prefetch as u64 + 1) * seg_size as u64);
+        bounded.read_exact(&mut [0; 1]).await.unwrap();
+        assert_eq!(
+            last_queued(&bounded_trace),
+            u32::try_from(prefetch).unwrap(),
+            "bounded range must open full prefetch immediately"
+        );
+    }
+}
+
+#[tokio::test]
+async fn high_rtt_loopback_ramping_caps_wire_depth_then_unlocks_full_pipeline() {
+    const SEG_SIZE: usize = 750_000;
+    let corpus = Corpus::generate(1025, 96, SEG_SIZE);
+    // 60 ms per-reply delay simulates a high-RTT provider link while keeping transfers fast.
+    let impairment = Impairment {
+        response_delay: Duration::from_millis(60),
+        ..Impairment::default()
+    };
+    let server = LoopbackServer::start_impaired(corpus.articles.clone(), impairment)
+        .await
+        .unwrap();
+    let endpoint = Endpoint::new(
+        "127.0.0.1",
+        server.addr().port(),
+        TlsMode::Plain,
+        None,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let pool = Pool::new(
+        endpoint,
+        PoolConfig {
+            max_connections: 20,
+            pipeline_depth: 4,
+            idle_timeout: Duration::from_secs(5),
+            min_connections: 0,
+        },
+        Downloads::new(80),
+    )
+    .unwrap();
+    let client = Arc::new(Client::new([Provider {
+        pool,
+        key: String::new(),
+        name: String::new(),
+        priority: 0,
+        backbone: None,
+    }]));
+    let layout = Arc::new(Layout::new(
+        corpus
+            .articles
+            .iter()
+            .map(|article| Segment {
+                message_id: article.message_id.clone(),
+                size: SEG_SIZE as u64,
+                expect: None,
+                trusted: false,
+            })
+            .collect(),
+    ));
+    let mut reader = SegmentReader::new(Arc::clone(&client), layout, 80).with_prewarm(false);
+
+    // During an 8 MB open-ended read (< 12 MB PIPELINE_RAMP_BYTES), ramping read-ahead
+    // holds 4 admission slots each on a 20c pool (1 body/conn), so peak wire busy stays <= 20
+    // even as ahead() grows to 27 segments.
+    let mut buf = vec![0; 256 * 1024];
+    let mut delivered = 0_usize;
+    let mut peak_busy_ramping = 0_usize;
+    while delivered < 8_000_000 {
+        let want = buf.len().min(8_000_000 - delivered);
+        let n = reader.read(&mut buf[..want]).await.unwrap();
+        assert!(n > 0);
+        assert_eq!(&buf[..n], &corpus.data[delivered..delivered + n]);
+        delivered += n;
+        peak_busy_ramping = peak_busy_ramping.max(client.stats()[0].busy);
+    }
+    assert!(
+        peak_busy_ramping <= 20,
+        "ramping open-ended read must cap wire concurrency to <= 1/conn (20), got {peak_busy_ramping}"
+    );
+
+    // Past 12 MB (PIPELINE_RAMP_BYTES), full pipeline_depth=4 unlocks so > 20 bodies
+    // pipeline concurrently across the 20 high-RTT connections.
+    let mut peak_busy_steady = 0_usize;
+    while delivered < 26_000_000 {
+        let want = buf.len().min(26_000_000 - delivered);
+        let n = reader.read(&mut buf[..want]).await.unwrap();
+        assert!(n > 0);
+        assert_eq!(&buf[..n], &corpus.data[delivered..delivered + n]);
+        delivered += n;
+        peak_busy_steady = peak_busy_steady.max(client.stats()[0].busy);
+    }
+    assert!(
+        peak_busy_steady > 20,
+        "steady-state sequential read past 12 MB must unlock pipelining (>20 busy), got {peak_busy_steady}"
+    );
 }

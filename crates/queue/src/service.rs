@@ -12,12 +12,13 @@ use std::time::{Duration, Instant};
 use futures_util::FutureExt;
 use infinidysk_core::{BlobId, FileMeta, ItemId, ItemKind, JobId, blob, media, name::fold};
 use infinidysk_db::{
-    Change, Db, FirstCheck, Handoff, HistoryEntry, Item, JobStatus, QueueEntry, now_ms,
+    Change, Db, FirstCheck, Handoff, HistoryEntry, Item, JobStatus, QueueEntry, Rejection, now_ms,
 };
 use infinidysk_nntp::Client;
 use tokio::sync::Notify;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 use crate::import::{
     self, FailureKind, Imported, Inspection, Inspector, Level, Output, Progress, Snapshot, Step,
@@ -30,10 +31,8 @@ const BACKOFF_MINUTES: [u64; 5] = [1, 2, 4, 8, 15];
 /// Upper bound on idle sleeps, so jobs waiting to retry start without a wake-up.
 const POLL: Duration = Duration::from_secs(5);
 const MAX_DUPLICATES: u32 = 99;
-/// Files whose first article id is compared against releases health had replaced.
-const REJECTED_PROBES: usize = 1000;
 const REJECTED: &str =
-    "Rejected: this release was recently replaced because its articles are missing.";
+    "Rejected: this NZB shares an article with a release that health recently replaced.";
 /// Jobs importing at once unless configured.
 pub const CONCURRENCY: usize = 2;
 /// Config key holding the global pause, `true` or absent.
@@ -143,6 +142,9 @@ pub struct Queue {
     concurrency: AtomicUsize,
     /// No new job starts while set; running ones finish.
     paused: AtomicBool,
+    /// A provider diagnostic holds new claims; see [`Queue::try_hold_for_diagnostic`]. Set
+    /// under `serial`, cleared by dropping its [`DiagnosticHold`].
+    diagnostic: AtomicBool,
     stall: Duration,
     counters: [AtomicU64; 5],
     rules: Mutex<Arc<import::Rules>>,
@@ -151,7 +153,11 @@ pub struct Queue {
     par2: AtomicBool,
     /// An inspection is running; one at a time.
     inspecting: AtomicBool,
+    observer: Option<ImportObserver>,
 }
+
+/// Told when a job lands in history; see [`Queue::with_import_observer`].
+type ImportObserver = Box<dyn Fn(JobId, JobStatus) + Send + Sync>;
 
 /// The one inspection that may run; dropping it admits the next.
 pub struct InspectionSlot<'a>(&'a Queue);
@@ -183,7 +189,8 @@ impl InspectionSlot<'_> {
         let mut inspector = Inspector::default();
         tokio::time::timeout_at(inspector.deadline(), async {
             for level in 0..=INNER_NZBS {
-                if queue.rejected(&job_name, &parsed).await? {
+                // A name match alone imports with a full check, which inspection does not run.
+                if queue.rejected(&job_name, &parsed).await? == Rejection::Articles {
                     return Ok(inspector.failed(FailureKind::Rejected, REJECTED.to_owned()));
                 }
                 let named = password
@@ -206,6 +213,18 @@ impl InspectionSlot<'_> {
         })
         .await
         .unwrap_or_else(|_| Ok(inspector.timed_out()))
+    }
+}
+
+/// Keeps the queue from starting jobs while a provider diagnostic runs; see
+/// [`Queue::try_hold_for_diagnostic`]. Dropping it lets the queue claim again at once.
+#[must_use = "the hold ends when this is dropped"]
+pub struct DiagnosticHold<'a>(&'a Queue);
+
+impl Drop for DiagnosticHold<'_> {
+    fn drop(&mut self) {
+        self.0.diagnostic.store(false, Ordering::Release);
+        self.0.wake.notify_one();
     }
 }
 
@@ -242,6 +261,11 @@ enum Outcome {
     /// Failed after the attempt replaced the queued NZB; history names the replacement.
     FailedAs(Box<QueueEntry>, String),
     Retry(String),
+    /// Waits for PAR2 repair `repair`, which wakes the job when it settles or is cancelled.
+    AwaitRepair {
+        repair: Uuid,
+        reason: String,
+    },
     /// The watchdog cancelled it.
     Stuck,
     /// The job was removed from the queue; nothing is recorded.
@@ -322,6 +346,7 @@ impl Queue {
             submit: tokio::sync::Mutex::new(()),
             concurrency: AtomicUsize::new(CONCURRENCY),
             paused: AtomicBool::new(false),
+            diagnostic: AtomicBool::new(false),
             stall: STALL,
             counters: Default::default(),
             rules: Mutex::default(),
@@ -329,7 +354,62 @@ impl Queue {
             verifier: OnceLock::new(),
             par2: AtomicBool::new(false),
             inspecting: AtomicBool::new(false),
+            observer: None,
         }
+    }
+
+    /// Calls `observer` once a job's final result is committed to history: a submission
+    /// refused on arrival, or an import that failed or completed. Duplicates, retries,
+    /// requeued stalls and removed jobs call nothing. It runs on the queue's task, so it
+    /// must return at once and never block.
+    #[must_use]
+    pub fn with_import_observer(
+        mut self,
+        observer: impl Fn(JobId, JobStatus) + Send + Sync + 'static,
+    ) -> Self {
+        self.observer = Some(Box::new(observer));
+        self
+    }
+
+    fn observe(&self, id: JobId, status: JobStatus) {
+        if let Some(observer) = &self.observer {
+            observer(id, status);
+        }
+    }
+
+    /// Holds new claims while a provider diagnostic runs, so no import starts during it.
+    /// Granted only when the queue is idle: no import is running and, unless the queue is
+    /// paused, no job is due. `None` otherwise, and while another hold exists. A job due at
+    /// the time wakes the queue to claim it, so successive holds never keep due work waiting.
+    /// Requests that ended attempts abandoned may still be draining; checking that the
+    /// providers are quiet is the caller's job.
+    ///
+    /// The check and the hold are one step under the claim lock, so a claim racing it either
+    /// lands first and is refused here, or comes after and is held. The lock is released
+    /// before this returns. Running imports, their watchdog, the stored pause, enqueue,
+    /// removal and pausing are untouched. Cancel-safe: the hold exists only once this
+    /// returns it.
+    pub async fn try_hold_for_diagnostic(&self) -> Option<DiagnosticHold<'_>> {
+        let _serial = self.serial.lock().await;
+        if self.diagnostic.load(Ordering::Acquire) || !self.lock_active().is_empty() {
+            return None;
+        }
+        if !self.is_paused() {
+            match self.db.next_jobs(now_ms(), 1).await {
+                Ok(due) if due.is_empty() => {}
+                Ok(_) => {
+                    // Due work goes first; the dispatcher may be asleep until its next poll.
+                    self.wake.notify_one();
+                    return None;
+                }
+                Err(error) => {
+                    tracing::warn!(reason = %error, "could not read the queue");
+                    return None;
+                }
+            }
+        }
+        self.diagnostic.store(true, Ordering::Release);
+        Some(DiagnosticHold(self))
     }
 
     /// Takes the inspection slot; `None` while another inspection holds it.
@@ -490,8 +570,10 @@ impl Queue {
 
     /// Validates and stores an NZB (plain, gzip or bzip2) and queues it; an identical stored
     /// NZB is reused. The same content already
-    /// queued returns that job instead. An invalid NZB is recorded as failed and returns its
-    /// error; a release health rejected is recorded as failed and returns that job.
+    /// queued returns that job instead, before any rejection applies. An invalid NZB is
+    /// recorded as failed and returns its error. An NZB in which some file's first article id
+    /// matches one health remembers is recorded as failed and returns that job; a name-only
+    /// match queues for a full availability check on import.
     pub async fn enqueue_owned(&self, job: &Submission<'_>, raw: Vec<u8>) -> Result<JobId, Error> {
         self.enqueue_with_unread_consent(job, raw, false).await
     }
@@ -524,12 +606,16 @@ impl Queue {
         };
         let total_bytes = parsed.files.iter().map(nzb::File::bytes).sum();
         let job_name = names::job_name(job.file_name);
+        // Keep the batched queries outside the submission lock. A queued duplicate
+        // takes precedence over both a rejection and a lookup error.
+        let rejection = self.rejected(&job_name, &parsed).await;
         let _submit = self.submit.lock().await;
         if let Some(id) = self.db.duplicate_submission(&content_hash, consent).await? {
             tracing::info!(job = %id, "same NZB already queued; returning that job");
             return Ok(id);
         }
-        if self.rejected(&job_name, &parsed).await? {
+        // A name match alone queues; the import checks every article.
+        if rejection? == Rejection::Articles {
             return self.refuse(job, total_bytes, REJECTED.to_owned()).await;
         }
         let mut nzb_blob = BlobId::new();
@@ -599,20 +685,21 @@ impl Queue {
         };
         self.db.add_history(&history, &[], &[]).await?;
         self.count(FAILED, 1);
+        self.observe(id, JobStatus::Failed);
         Ok(id)
     }
 
-    /// Whether health asked an Arr to replace this release.
-    async fn rejected(&self, job_name: &str, parsed: &nzb::Nzb) -> Result<bool, Error> {
-        // Health remembers each rejected file's leading ids, so a file's first id is enough.
+    /// How this NZB matches a release health asked an Arr to replace. Called at
+    /// submission, at inspection and at each worker attempt, including for inner NZBs.
+    async fn rejected(&self, job_name: &str, parsed: &nzb::Nzb) -> Result<Rejection, Error> {
+        // Compare just the first id of each file. A late file may be the only match.
         let ids: Vec<&str> = parsed
             .files
             .iter()
             .filter_map(|f| f.segments.first())
-            .take(REJECTED_PROBES)
             .map(|s| s.id.as_str())
             .collect();
-        Ok(self.db.is_rejected(job_name, &ids, now_ms()).await?)
+        Ok(self.db.rejection(job_name, &ids, now_ms()).await?)
     }
 
     /// Queues a failed history job again from its stored NZB, as a new job.
@@ -673,10 +760,11 @@ impl Queue {
         }
     }
 
-    /// The next due job not already importing, marked active; none while paused.
+    /// The next due job not already importing, marked active; none while paused or held for
+    /// a diagnostic.
     async fn claim(&self) -> Option<(QueueEntry, Running)> {
         let _serial = self.serial.lock().await;
-        if self.is_paused() {
+        if self.is_paused() || self.diagnostic.load(Ordering::Acquire) {
             return None;
         }
         let active = self.active();
@@ -759,6 +847,14 @@ impl Queue {
                     .await
                     .map_err(Error::from)
             }
+            Outcome::AwaitRepair { repair, reason } => {
+                tracing::warn!(job = %job.id, %reason, "import interrupted; retrying later");
+                self.count(RETRIED, 1);
+                self.db
+                    .retry_job_after_par2(job.id, repair, retry_at(job.attempts), &reason)
+                    .await
+                    .map_err(Error::from)
+            }
             Outcome::Failed(reason) => self.fail(job, started, reason).await,
             Outcome::FailedAs(failed, reason) => self.fail(&failed, started, reason).await,
             Outcome::Stuck if job.stuck_count.saturating_add(1) >= STUCK_LIMIT => {
@@ -820,6 +916,7 @@ impl Queue {
         if self.db.finish_job(&history, &[], &[], &[], &[]).await? {
             self.count(FAILED, 1);
             self.count(IMPORT_MS, elapsed_ms(started));
+            self.observe(job.id, JobStatus::Failed);
         }
         Ok(())
     }
@@ -902,6 +999,7 @@ impl Queue {
             self.count(COMPLETED, 1);
             self.count(BYTES, history.total_bytes);
             self.count(IMPORT_MS, elapsed_ms(started));
+            self.observe(job.id, JobStatus::Completed);
         } else {
             tracing::info!(job = %job.id, "job removed while importing; result discarded");
         }
@@ -924,7 +1022,10 @@ impl Queue {
         let prior_success = if par2 {
             match self.db.par2_result(repair_owner, false).await? {
                 Some(job) if job.pending() => {
-                    return Ok(Outcome::Retry("Waiting for PAR2 repair.".to_owned()));
+                    return Ok(Outcome::AwaitRepair {
+                        repair: job.id,
+                        reason: "Waiting for PAR2 repair.".to_owned(),
+                    });
                 }
                 Some(job) if matches!(job.state, 2 | 3) => Some(job.claim()),
                 _ => None,
@@ -959,12 +1060,23 @@ impl Queue {
             Ok(parsed) => parsed,
             Err(error) => return Ok(Outcome::Failed(error.to_string())),
         };
-        let rules = Arc::clone(&self.rules.lock().unwrap_or_else(PoisonError::into_inner));
+        let mut rules = Arc::clone(&self.rules.lock().unwrap_or_else(PoisonError::into_inner));
         let mut inner: Option<Inner> = None;
         for _ in 0..=INNER_NZBS {
-            // A job queued before health rejected its release.
-            if self.rejected(&job.job_name, &parsed).await? {
-                return Ok(Outcome::Failed(REJECTED.to_owned()));
+            // Classified once per attempt and per inner NZB, before its import starts. A
+            // rejection health records while the import runs does not stop its publication.
+            match self.rejected(&job.job_name, &parsed).await? {
+                // A job queued before health rejected its release.
+                Rejection::Articles => return Ok(Outcome::Failed(REJECTED.to_owned())),
+                // The same name may be a new upload: check every article, for this job only.
+                Rejection::Name if rules.check_percent < 100 => {
+                    tracing::info!(
+                        job = %job.id,
+                        "name matches a release health recently replaced; checking every article"
+                    );
+                    Arc::make_mut(&mut rules).check_percent = 100;
+                }
+                Rejection::Name | Rejection::None => {}
             }
             // The password in the job's name opens what the job posted, not an inner NZB's files.
             let named = names::password(&job.file_name).filter(|_| inner.is_none());
@@ -1046,19 +1158,25 @@ impl Queue {
                     }
                     if let Some(result) = self.db.par2_result(repair_owner, false).await? {
                         if result.pending() {
-                            return Ok(Outcome::Retry("Waiting for PAR2 repair.".to_owned()));
+                            return Ok(Outcome::AwaitRepair {
+                                repair: result.id,
+                                reason: "Waiting for PAR2 repair.".to_owned(),
+                            });
                         }
+                        // The repair has ended, so the park makes the job due at once.
                         if matches!(result.state, 2 | 3) && Some(result.claim()) != prior_success {
-                            return Ok(Outcome::Retry(
-                                "PAR2 completed during the import.".to_owned(),
-                            ));
+                            return Ok(Outcome::AwaitRepair {
+                                repair: result.id,
+                                reason: "PAR2 completed during the import.".to_owned(),
+                            });
                         }
                     } else {
                         match self.db.request_par2(repair_owner, false, now_ms()).await {
-                            Ok(Some(_)) => {
-                                return Ok(Outcome::Retry(format!(
-                                    "Waiting for PAR2 repair: {error}"
-                                )));
+                            Ok(Some(repair)) => {
+                                return Ok(Outcome::AwaitRepair {
+                                    repair,
+                                    reason: format!("Waiting for PAR2 repair: {error}"),
+                                });
                             }
                             Err(infinidysk_db::Error::RepairQueueFull) => {
                                 return Ok(Outcome::Retry("The repair queue is full.".to_owned()));
@@ -1372,6 +1490,7 @@ fn history(
 mod tests {
     use std::fmt::Write as _;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
     use infinidysk_db::{Db, now_ms};
@@ -1380,8 +1499,9 @@ mod tests {
 
     use super::{Queue, Submission};
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_removal_between_reading_and_claiming_a_job_fetches_and_records_nothing() {
+    /// A queue importing from a loopback server holding one small posted file, its NZB and
+    /// a count of results told to the import observer.
+    async fn fixture() -> (LoopbackServer, Arc<Queue>, Vec<u8>, Arc<AtomicUsize>) {
         let articles = post("c", "Clip.mkv", &[7; 4000], 1000);
         let mut xml = String::from("<nzb><file poster=\"p\" date=\"0\" subject=\"Clip.mkv\">");
         xml.push_str("<groups><group>a.b</group></groups><segments>");
@@ -1424,14 +1544,28 @@ mod tests {
         let db = Db::connect(&format!("sqlite:{}", path.display()))
             .await
             .unwrap();
-        let queue = Arc::new(Queue::new(db, Arc::new(client)));
-        let job = Submission {
-            file_name: "job.nzb",
-            category: "tv",
-            priority: 0,
-            post_processing: 0,
-        };
-        let id = queue.enqueue(&job, xml.as_bytes()).await.unwrap();
+        let observed = Arc::new(AtomicUsize::new(0));
+        let queue = Arc::new(Queue::new(db, Arc::new(client)).with_import_observer({
+            let observed = Arc::clone(&observed);
+            move |_, _| {
+                observed.fetch_add(1, Ordering::Relaxed);
+            }
+        }));
+        (server, queue, xml.into_bytes(), observed)
+    }
+
+    const JOB: Submission<'static> = Submission {
+        file_name: "job.nzb",
+        category: "tv",
+        priority: 0,
+        post_processing: 0,
+    };
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_removal_between_reading_and_claiming_a_job_fetches_and_records_nothing() {
+        let (server, queue, xml, observed) = fixture().await;
+        let job = JOB;
+        let id = queue.enqueue(&job, &xml).await.unwrap();
 
         // The steps of `claim`, with the removal sent after its read.
         let serial = queue.serial.lock().await;
@@ -1453,6 +1587,7 @@ mod tests {
         assert_eq!(server.body_commands(), 0, "no article fetched");
         assert_eq!(queue.db.queue().await.unwrap().len(), 0, "not queued");
         assert_eq!(queue.db.history().await.unwrap().len(), 0, "no history");
+        assert_eq!(observed.load(Ordering::Relaxed), 0, "nothing to tell");
         assert!(
             queue
                 .db
@@ -1460,6 +1595,169 @@ mod tests {
                 .await
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_diagnostic_hold_stops_claims_only_until_dropped() {
+        let (_server, queue, xml, _) = fixture().await;
+        let hold = queue.try_hold_for_diagnostic().await.expect("idle queue");
+        assert!(
+            queue.try_hold_for_diagnostic().await.is_none(),
+            "one hold at a time"
+        );
+
+        // Submitting, pausing and resuming work as usual; nothing starts.
+        let id = queue.enqueue(&JOB, &xml).await.unwrap();
+        queue.set_paused(true).await.unwrap();
+        queue.set_paused(false).await.unwrap();
+        assert!(!queue.is_paused());
+        assert!(!queue.process_next().await, "held");
+        assert_eq!(queue.db.queue().await.unwrap()[0].id, id, "still queued");
+
+        drop(hold);
+        assert!(queue.process_next().await, "claims again once dropped");
+        assert_eq!(queue.db.history().await.unwrap()[0].0.id, id);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_hold_leaves_the_stored_pause_as_the_user_set_it() {
+        let (_server, queue, xml, _) = fixture().await;
+        queue.enqueue(&JOB, &xml).await.unwrap();
+        queue.set_paused(true).await.unwrap();
+        let hold = queue
+            .try_hold_for_diagnostic()
+            .await
+            .expect("due work waits for the pause anyway");
+        drop(hold);
+        assert!(queue.is_paused());
+        let stored = queue.db.config().await.unwrap();
+        assert!(
+            stored
+                .iter()
+                .any(|(k, v)| k == super::PAUSED_KEY && v == "true")
+        );
+        assert!(!queue.process_next().await, "still paused");
+
+        // Resumed during a hold: the job waits for the hold, then starts.
+        let hold = queue.try_hold_for_diagnostic().await.unwrap();
+        queue.set_paused(false).await.unwrap();
+        assert!(!queue.process_next().await);
+        drop(hold);
+        assert!(queue.process_next().await);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn due_work_gets_its_turn_between_holds() {
+        let (_server, queue, xml, _) = fixture().await;
+        let hold = queue.try_hold_for_diagnostic().await.unwrap();
+        queue.enqueue(&JOB, &xml).await.unwrap();
+        drop(hold);
+        assert!(
+            queue.try_hold_for_diagnostic().await.is_none(),
+            "the job that came due during the hold goes first"
+        );
+        assert!(queue.process_next().await);
+        assert!(
+            queue.try_hold_for_diagnostic().await.is_some(),
+            "idle again"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_running_import_refuses_the_hold_and_finishes_unhindered() {
+        let (server, queue, xml, observed) = fixture().await;
+        let id = queue.enqueue(&JOB, &xml).await.unwrap();
+        let (job, running) = queue.claim().await.unwrap();
+        assert!(queue.try_hold_for_diagnostic().await.is_none());
+
+        queue.process(job, running).await;
+        assert!(server.body_commands() > 0);
+        assert_eq!(queue.db.history().await.unwrap()[0].0.id, id);
+        assert_eq!(observed.load(Ordering::Relaxed), 1);
+        assert!(queue.try_hold_for_diagnostic().await.is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_claim_that_read_its_job_first_refuses_the_hold() {
+        let (_server, queue, xml, _) = fixture().await;
+        queue.enqueue(&JOB, &xml).await.unwrap();
+
+        // The steps of `claim`, with the hold asked for after its read.
+        let serial = queue.serial.lock().await;
+        let job = queue.db.next_jobs(now_ms(), 1).await.unwrap().remove(0);
+        let holding = tokio::spawn({
+            let queue = Arc::clone(&queue);
+            async move { queue.try_hold_for_diagnostic().await.is_some() }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!holding.is_finished(), "the hold waits for the claim");
+        let _running = queue.activate(job.id);
+        drop(serial);
+        assert!(!holding.await.unwrap(), "refused: an import is active");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_hold_taken_first_refuses_a_claim_for_work_queued_after_it() {
+        let (_server, queue, xml, _) = fixture().await;
+        let hold = queue.try_hold_for_diagnostic().await.unwrap();
+        queue.enqueue(&JOB, &xml).await.unwrap();
+        assert!(queue.claim().await.is_none());
+        assert!(queue.active().is_empty(), "nothing claimed");
+        drop(hold);
+        assert!(queue.claim().await.is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cancelled_hold_request_leaves_no_hold() {
+        let (_server, queue, xml, _) = fixture().await;
+        let serial = queue.serial.lock().await;
+        let asked =
+            tokio::time::timeout(Duration::from_millis(50), queue.try_hold_for_diagnostic()).await;
+        assert!(asked.is_err(), "waits for the claim lock");
+        drop(serial);
+        queue.enqueue(&JOB, &xml).await.unwrap();
+        assert!(queue.claim().await.is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn dropping_the_hold_wakes_the_dispatcher() {
+        let (_server, queue, xml, _) = fixture().await;
+        let hold = queue.try_hold_for_diagnostic().await.unwrap();
+        let dispatcher = tokio::spawn({
+            let queue = Arc::clone(&queue);
+            async move { queue.run().await }
+        });
+        let id = queue.enqueue(&JOB, &xml).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(queue.active().is_empty(), "held");
+        assert!(
+            queue.db.history().await.unwrap().is_empty(),
+            "nothing imported"
+        );
+
+        // Well inside the dispatcher's idle poll, so only the wake-up can start it.
+        drop(hold);
+        let imported = tokio::time::timeout(super::POLL / 2, async {
+            loop {
+                if queue
+                    .db
+                    .history()
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|(h, _)| h.id == id)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        dispatcher.abort();
+        assert!(
+            imported.is_ok(),
+            "the job imported soon after the hold ended"
         );
     }
 

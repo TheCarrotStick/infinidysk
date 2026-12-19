@@ -547,6 +547,14 @@ async fn import_at(
     name: &str,
     percent: u8,
 ) -> (Db, Item, JobId) {
+    let (db, queue) = checking_queue(server, percent).await;
+    let (item, job) = import_through(&queue, &db, articles, len, name).await;
+    (db, item, job)
+}
+
+/// A queue on a fresh database, sampling `percent` and running the first health check of
+/// a 100 % import.
+async fn checking_queue(server: &LoopbackServer, percent: u8) -> (Db, Queue) {
     let path = std::env::temp_dir().join(format!("infinidysk-health-{}.sqlite", ItemId::new()));
     let db = Db::connect(&format!("sqlite:{}", path.display()))
         .await
@@ -554,6 +562,17 @@ async fn import_at(
     let queue = Queue::new(db.clone(), client(server));
     queue.set_verifier(Arc::new(FirstCheck));
     queue.update_rules(|r| r.check_percent = percent);
+    (db, queue)
+}
+
+/// Imports `articles` of file `name` through `queue` as `/content/tv/job/job.<ext>`.
+async fn import_through(
+    queue: &Queue,
+    db: &Db,
+    articles: &[Article],
+    len: usize,
+    name: &str,
+) -> (Item, JobId) {
     let job = Submission {
         file_name: "job.nzb",
         category: "tv",
@@ -571,7 +590,7 @@ async fn import_at(
         .await
         .unwrap()
         .unwrap();
-    (db, item, job)
+    (item, job)
 }
 
 #[tokio::test]
@@ -601,6 +620,24 @@ async fn a_full_import_is_the_first_health_check() {
             .requested_at
             .is_some()
     );
+}
+
+#[tokio::test]
+async fn a_name_matched_import_is_the_first_health_check() {
+    let (articles, len) = mkv("name-matched");
+    let server = LoopbackServer::start(articles.clone()).await.unwrap();
+    let (db, queue) = checking_queue(&server, 5).await;
+    db.reject_release("job", &["replaced-0@loopback"], 0, i64::MAX)
+        .await
+        .unwrap();
+    let (item, _) = import_through(&queue, &db, &articles, len, "a.mkv").await;
+    let (_, status) = db.health(item.id).await.unwrap().unwrap();
+    assert_eq!(
+        status.state,
+        HealthState::Healthy,
+        "the name forced a full check"
+    );
+    assert!(status.last_check.is_some());
 }
 
 /// A running [`sonarr`], as the only Arr instance.
@@ -2989,7 +3026,7 @@ async fn replacements_of_one_episode_stop_at_the_cap_even_after_a_good_successor
     );
     assert_eq!(
         check.message.as_deref(),
-        Some("The replacement /content/tv/next/next.mkv passed its sampled health check")
+        Some("Replacement passed its sampled health check: /content/tv/next/next.mkv")
     );
     // A retried webhook delivery writes nothing twice.
     let rows = db.item_checks(broken.id, 50).await.unwrap().len();
@@ -4162,7 +4199,7 @@ async fn outlasted_wait(late: bool) {
         !calls.iter().any(|c| c.starts_with("DELETE ")),
         "a file the Arr replaced asks for nothing: {calls:?}"
     );
-    let passed = "The replacement /content/new.mkv passed its sampled health check";
+    let passed = "Replacement passed its sampled health check: /content/new.mkv";
     if !late {
         assert!(db.replacement_linked(item.id).await.unwrap(), "{calls:?}");
         let latest = db.item_checks(item.id, 1).await.unwrap().remove(0);
@@ -4379,7 +4416,7 @@ async fn a_linked_replacement_reports_before_the_replaced_file_is_deleted() {
         messages,
         [
             "sonarr imported a replacement",
-            "The replacement /content/new.mkv passed its sampled health check"
+            "Replacement passed its sampled health check: /content/new.mkv"
         ]
     );
 }
@@ -5054,4 +5091,121 @@ async fn sportarr_category_protects_a_download_before_link_adoption() {
             Vec::<uuid::Uuid>::new()
         );
     }
+}
+
+type Signals = Arc<Mutex<Vec<(ItemId, bool)>>>;
+
+/// `health` with an action observer that records every call, in order, into `signals`.
+fn observed(health: Health, signals: &Signals) -> Health {
+    let signals = Arc::clone(signals);
+    health.with_action_observer(move |item, needed| signals.lock().unwrap().push((item, needed)))
+}
+
+/// Makes `item` due now in the state it has.
+async fn due(db: &Db, item: &Item) {
+    let (_, mut status) = db.health(item.id).await.unwrap().unwrap();
+    status.next_check = Some(0);
+    db.set_health(item.id, &status, Recheck::None)
+        .await
+        .unwrap();
+}
+
+/// A file is reported once when health gives up on it and once when a check finds it
+/// usable again; rechecks that keep either state report nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_action_observer_hears_a_file_enter_and_leave_action_needed() {
+    let (articles, len) = mkv("observed");
+    let full = LoopbackServer::start(articles.clone()).await.unwrap();
+    let empty = LoopbackServer::start(Vec::new()).await.unwrap();
+    let (db, item, _) = import(&full, &articles, len).await;
+    let signals = Signals::default();
+    let (_arr_tx, arr) = watch::channel(Vec::new());
+    let (_settings_tx, settings) = watch::channel(Settings {
+        auto_repair: false,
+        ..Settings::default()
+    });
+    let broken = observed(
+        Health::new(db.clone(), client(&empty), arr.clone(), settings.clone()).unwrap(),
+        &signals,
+    );
+    let good = observed(
+        Health::new(db.clone(), client(&full), arr, settings).unwrap(),
+        &signals,
+    );
+
+    let (_, mut status) = db.health(item.id).await.unwrap().unwrap();
+    status.state = HealthState::Repairing;
+    status.next_check = Some(0);
+    db.set_health(item.id, &status, Recheck::None)
+        .await
+        .unwrap();
+    assert!(broken.step().await.unwrap());
+    assert_eq!(
+        db.health(item.id).await.unwrap().unwrap().1.state,
+        HealthState::ActionNeeded
+    );
+    assert_eq!(*signals.lock().unwrap(), [(item.id, true)]);
+
+    // A daily check that still misses keeps the file where it is.
+    due(&db, &item).await;
+    assert!(broken.step().await.unwrap());
+    let (_, still) = db.health(item.id).await.unwrap().unwrap();
+    assert_eq!(still.state, HealthState::ActionNeeded);
+    assert!(still.last_check.is_some(), "the check ran");
+    assert_eq!(*signals.lock().unwrap(), [(item.id, true)]);
+
+    due(&db, &item).await;
+    assert!(good.step().await.unwrap());
+    assert_eq!(
+        db.health(item.id).await.unwrap().unwrap().1.state,
+        HealthState::Healthy
+    );
+    assert_eq!(
+        *signals.lock().unwrap(),
+        [(item.id, true), (item.id, false)]
+    );
+
+    // A routine check of a healthy file is no recovery.
+    due(&db, &item).await;
+    assert!(good.step().await.unwrap());
+    assert_eq!(signals.lock().unwrap().len(), 2);
+}
+
+/// A user's recheck or repair request moves a file out of `action_needed` without a
+/// check confirming it, so neither it nor the check after it is reported.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_action_observer_ignores_requests_that_restart_a_file() {
+    use infinidysk_db::Guarded;
+    let (articles, len) = mkv("observed-requests");
+    let server = LoopbackServer::start(articles.clone()).await.unwrap();
+    let (db, item, _) = import(&server, &articles, len).await;
+    needs_action(&db, &item, 3).await;
+    let signals = Signals::default();
+    let (_arr_tx, arr) = watch::channel(Vec::new());
+    let (_settings_tx, settings) = watch::channel(Settings::default());
+    let health = observed(
+        Health::new(db.clone(), client(&server), arr, settings).unwrap(),
+        &signals,
+    );
+
+    assert_eq!(
+        health.recheck_action_needed(item.id).await.unwrap(),
+        Guarded::Applied
+    );
+    assert!(health.step().await.unwrap());
+    assert_eq!(
+        db.health(item.id).await.unwrap().unwrap().1.state,
+        HealthState::Healthy
+    );
+
+    needs_action(&db, &item, 0).await;
+    assert_eq!(
+        health.repair_action_needed(item.id).await.unwrap(),
+        Guarded::Applied
+    );
+    assert_eq!(
+        db.health(item.id).await.unwrap().unwrap().1.state,
+        HealthState::Repairing
+    );
+    assert!(signals.lock().unwrap().is_empty());
 }

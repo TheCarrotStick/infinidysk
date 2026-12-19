@@ -49,18 +49,37 @@ pub(super) async fn get_settings(State(admin): State<Arc<Admin>>) -> Json<Settin
     Json(view(&admin, &store))
 }
 
-/// Replaces every setting; provider, `WebDAV` and Arr changes apply at once.
+/// Replaces every setting; provider, `WebDAV` and Arr changes apply at once. A document
+/// without `notification_destinations`, such as one saved before notifications existed,
+/// keeps the saved destinations; send `[]` to remove them.
 #[utoipa::path(put, path = "/api/v1/settings", tag = "settings", request_body = Settings,
     responses(
         (status = 200, body = SettingsView),
         (status = 400, body = ApiError, description = "Invalid or locked by the environment"),
+        (status = 409, body = ApiError, description = "The kept notification destinations changed during the write"),
     ))]
 pub(super) async fn put_settings(
     State(admin): State<Arc<Admin>>,
-    Json(settings): Json<Settings>,
+    body: Result<Json<serde_json::Value>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Json<SettingsView>, Fail> {
-    write_settings(&admin, settings, None).await
+    let Ok(Json(serde_json::Value::Object(mut tree))) = body else {
+        return Err(Fail::Bad("Expected a valid settings object".into()));
+    };
+    let mut expected = None;
+    if !tree.contains_key(NOTIFICATIONS) {
+        // Masked secrets are restored on save, as for any masked entry that keeps its id.
+        let store = admin.config.read().await;
+        let kept = serde_json::to_value(&store.settings().masked().notification_destinations)
+            .map_err(|_| Fail::Internal)?;
+        tree.insert(NOTIFICATIONS.to_owned(), kept);
+        // Fail rather than write back a list another writer has since changed.
+        expected = Some(store.revision());
+    }
+    let settings = config::decode_settings(serde_json::Value::Object(tree))?;
+    write_settings(admin, settings, expected).await
 }
+
+const NOTIFICATIONS: &str = "notification_destinations";
 
 const STALE: &str = "the settings changed after this revision was read; read them again";
 
@@ -105,7 +124,7 @@ pub(super) async fn patch_settings(
     let candidate = config::decode_settings(snapshot)?;
     let decoded = serde_json::to_value(&candidate).map_err(|_| Fail::Internal)?;
     config::check_input("", &changes, &decoded)?;
-    write_settings(&admin, candidate, Some(patch.revision)).await
+    write_settings(admin, candidate, Some(patch.revision)).await
 }
 
 /// A replaced list keeps the secret of every entry that stays and takes none for a new one.
@@ -115,6 +134,43 @@ fn keep_list_secrets(
 ) -> Result<(), Fail> {
     use serde_json::Value;
     let bad = |path: String, reason: &str| Fail::Setting(path, reason.to_owned());
+    // A notification has several secrets. Supply only the masked fields from the
+    // same service and id. ConfigStore checks the destination before restoring them.
+    if let Some(Value::Array(entries)) = changes.get_mut("notification_destinations") {
+        for entry in entries {
+            let Some(id) = entry
+                .get("id")
+                .and_then(Value::as_str)
+                .and_then(|s| Uuid::parse_str(s).ok())
+            else {
+                continue;
+            };
+            let Some(old) = current
+                .notification_destinations
+                .iter()
+                .find(|d| d.id == id)
+            else {
+                continue;
+            };
+            let mut old = old.clone();
+            old.mask();
+            let Value::Object(fields) =
+                serde_json::to_value(old.service).map_err(|_| Fail::Internal)?
+            else {
+                continue;
+            };
+            let Some(Value::Object(service)) = entry.get_mut("service") else {
+                continue;
+            };
+            if service.get("kind") == fields.get("kind") {
+                for (field, value) in fields {
+                    if value == config::MASK {
+                        service.entry(field).or_insert(value);
+                    }
+                }
+            }
+        }
+    }
     for (list, secret) in [("providers", "password"), ("arr_instances", "api_key")] {
         let Some(Value::Array(entries)) = changes.get_mut(list) else {
             continue;
@@ -177,14 +233,13 @@ fn check_candidate_endpoints(settings: &Settings) -> Result<(), Fail> {
     }
 }
 
-pub(super) async fn write_settings(
-    admin: &Admin,
+async fn write_settings(
+    admin: Arc<Admin>,
     settings: Settings,
     expected: Option<Uuid>,
 ) -> Result<Json<SettingsView>, Fail> {
     // The probe can hang on a dead share, so it runs before the settings lock.
-    let wanted = |current: &config::Imports| {
-        let next = &settings.imports;
+    let wanted = |current: &config::Imports, next: &config::Imports| {
         let dir = next.strm_dir.trim();
         (next.strategy == ImportStrategy::Strm
             && dir.starts_with('/')
@@ -192,7 +247,14 @@ pub(super) async fn write_settings(
             .then(|| dir.to_owned())
     };
     check_candidate_endpoints(&settings)?;
-    let probed = wanted(&admin.config.read().await.settings().imports);
+    let (probed, saved_bucket, revision) = {
+        let store = admin.config.read().await;
+        (
+            wanted(&store.settings().imports, &settings.imports),
+            store.settings().par2_bucket.clone(),
+            store.revision(),
+        )
+    };
     if let Some(dir) = &probed
         && let Err(reason) = admin.live.probe_strm_dir(dir).await
     {
@@ -201,36 +263,72 @@ pub(super) async fn write_settings(
             format!("Cannot write STRM files in {dir:?}: {reason}"),
         ));
     }
-    let mut store = admin.config.write().await;
-    if expected.is_some_and(|revision| revision != store.revision()) {
-        return Err(Fail::Conflict(STALE.to_owned()));
-    }
-    if let Some(dir) = wanted(&store.settings().imports)
-        && probed.as_ref() != Some(&dir)
-    {
-        return Err(Fail::Setting(
-            "imports.strm_dir".to_owned(),
-            "Settings changed while the STRM folder was checked; save again".to_owned(),
-        ));
-    }
-    let dir = admin.live.default_cache_dir();
-    let pins = admin
-        .pins
-        .check_settings(
-            &crate::app::effective_tuning(&store.settings().performance, dir),
-            &crate::app::effective_tuning(&settings.performance, dir),
-            admin.live.cache(),
-        )
+    // A bucket change does its network I/O here, before any lock, and then commits only
+    // if no other save came between.
+    let bucket = admin.repairs.bucket();
+    let planned = bucket
+        .prepare(&saved_bucket, &settings.par2_bucket, revision)
         .await?;
-    store.save(settings).await?;
-    store.generate_missing_secrets().await?;
-    if let Err(error) = admin.live.apply(store.settings()).await {
-        return Err(Fail::Bad(format!("saved, but could not apply: {error:#}")));
+    let changing_bucket = planned.is_some();
+    let save = async move {
+        let bucket = admin.repairs.bucket();
+        let transition = match &planned {
+            Some(_) => Some(bucket.lock().await),
+            None => None,
+        };
+        let mut store = admin.config.write().await;
+        if store.settings().par2_bucket != saved_bucket
+            || expected.is_some_and(|revision| revision != store.revision())
+            || planned
+                .as_ref()
+                .is_some_and(|planned| planned.revision() != store.revision())
+        {
+            return Err(Fail::Conflict(STALE.to_owned()));
+        }
+        if let Some(dir) = wanted(&store.settings().imports, &settings.imports)
+            && probed.as_ref() != Some(&dir)
+        {
+            return Err(Fail::Setting(
+                "imports.strm_dir".to_owned(),
+                "Settings changed while the STRM folder was checked; save again".to_owned(),
+            ));
+        }
+        let dir = admin.live.default_cache_dir();
+        let pins = admin
+            .pins
+            .check_settings(
+                &crate::app::effective_tuning(&store.settings().performance, dir),
+                &crate::app::effective_tuning(&settings.performance, dir),
+                admin.live.cache(),
+            )
+            .await?;
+        store.save(settings).await?;
+        let saved_bucket = store.settings().par2_bucket.clone();
+        // The save is committed: apply it even if a missing key cannot be generated, so
+        // running services (notification workers among them) match what is stored.
+        let generated = store.generate_missing_secrets().await;
+        let applied = admin.live.apply(store.settings()).await;
+        drop(pins);
+        let view = view(&admin, &store);
+        drop(store);
+        // Outside the settings lock: the commit waits for staging.
+        if let Some(planned) = planned {
+            bucket.commit(planned, &saved_bucket).await?;
+        }
+        drop(transition);
+        if let Err(error) = applied {
+            return Err(Fail::Bad(format!("saved, but could not apply: {error:#}")));
+        }
+        generated?;
+        Ok(Json(view))
+    };
+    // After the first durable write a disconnected caller must not leave the
+    // old bucket running with settings that have already changed.
+    if changing_bucket {
+        tokio::spawn(save).await.map_err(|_| Fail::Internal)?
+    } else {
+        save.await
     }
-    drop(pins);
-    let view = view(admin, &store);
-    drop(store);
-    Ok(Json(view))
 }
 
 #[derive(Serialize, ToSchema)]
@@ -420,4 +518,37 @@ pub(super) async fn get_performance(
         missing_hits: admin.client.missing_hits(),
         free_bytes,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn notification_patch_keeps_omitted_credentials_only_for_the_same_endpoint() {
+        let id = Uuid::new_v4();
+        let saved: Settings = serde_json::from_value(json!({"notification_destinations": [{
+            "id": id, "name": "office", "enabled": true, "allow_private": false,
+            "events": [], "service": {"kind":"webhook", "url":"https://example.org/notify", "secret":"test-only"}
+        }]})).unwrap();
+        let mut patch = json!({"notification_destinations": [{
+            "id": id, "name": "alerts", "enabled": true, "allow_private": false,
+            "events": [], "service": {"kind":"webhook"}
+        }]});
+        assert!(keep_list_secrets(patch.as_object_mut().unwrap(), &saved).is_ok());
+        let service = &mut patch["notification_destinations"][0]["service"];
+        assert_eq!(service["secret"], config::MASK);
+        assert_eq!(service["url"], config::MASK);
+        let mut same: Settings = serde_json::from_value(patch.clone()).unwrap();
+        same.notification_destinations[0].restore(&saved).unwrap();
+        assert_eq!(
+            same.notification_destinations[0].service,
+            saved.notification_destinations[0].service
+        );
+        patch["notification_destinations"][0]["service"]["url"] =
+            json!("https://elsewhere.example.org");
+        let mut moved: Settings = serde_json::from_value(patch).unwrap();
+        assert!(moved.notification_destinations[0].restore(&saved).is_err());
+    }
 }
