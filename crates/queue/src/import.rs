@@ -84,7 +84,7 @@ const SAMPLE_FRACTION: u64 = 5;
 
 /// Requests the article sample and the media checks take.
 fn checks(segments: usize, media: usize, percent: u8) -> usize {
-    media::sample(segments, percent).len() + 2 * media
+    media::import_sample_len(segments, percent) + 2 * media
 }
 
 /// What an import checks beyond the fixed policy.
@@ -438,6 +438,8 @@ struct Chain {
 /// Articles held by the job and the size at which to check for cache evictions again.
 struct Bodies {
     entries: HashMap<String, Held>,
+    /// Last articles whose sizes we inferred after a missing or corrupt BODY.
+    unavailable_tails: HashSet<String>,
     next_sweep: usize,
 }
 
@@ -445,6 +447,7 @@ impl Default for Bodies {
     fn default() -> Self {
         Self {
             entries: HashMap::new(),
+            unavailable_tails: HashSet::new(),
             next_sweep: SWEEP_EVERY,
         }
     }

@@ -380,20 +380,28 @@ async fn import_posted(
     files: &[(String, Vec<u8>)],
     article: usize,
 ) -> (LoopbackServer, Db, infinidysk_db::HistoryEntry) {
-    let posted: Vec<_> = files
-        .iter()
-        .enumerate()
-        .map(|(i, (name, v))| (name, post(&format!("v{i}"), name, v, article), v.len()))
-        .collect();
-    let xml = nzb(&posted
-        .iter()
-        .map(|(n, a, len)| (n.as_str(), a.as_slice(), *len, article))
-        .collect::<Vec<_>>());
-    let articles = posted.into_iter().flat_map(|(_, a, _)| a).collect();
+    let (xml, articles) = post_files(files, article);
     let (server, queue) = setup(articles).await;
     let db = queue.db().clone();
     let history = run(&queue, &db, &xml).await;
     (server, db, history)
+}
+
+fn post_files(files: &[(impl AsRef<str>, Vec<u8>)], article: usize) -> (Vec<u8>, Vec<Article>) {
+    let posted: Vec<_> = files
+        .iter()
+        .enumerate()
+        .map(|(i, (name, v))| {
+            let name = name.as_ref();
+            (name, post(&format!("v{i}"), name, v, article), v.len())
+        })
+        .collect();
+    let xml = nzb(&posted
+        .iter()
+        .map(|(n, a, len)| (*n, a.as_slice(), *len, article))
+        .collect::<Vec<_>>());
+    let articles = posted.into_iter().flat_map(|(_, a, _)| a).collect();
+    (xml, articles)
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -422,13 +430,11 @@ async fn archive_volumes_with_service_blocks_import_without_fetching_an_article_
             history.fail_message
         );
         assert!(meta(&db, "/content/tv/job/job.mkv").await.is_some());
-        // Each article once: the first and last for the layout, a middle one where a
-        // record header lies in it.
-        assert_eq!(
-            server.body_commands(),
-            4 * articles,
-            "{service}-byte records"
-        );
+        // First and last article of each volume for layout verification; only the final
+        // volume (`split_after == false`) scans past its member into a middle-article
+        // recovery record (300 KB).
+        let expected = 4 * 2 + usize::from(articles > 2);
+        assert_eq!(server.body_commands(), expected, "{service}-byte records");
     }
 }
 
@@ -475,6 +481,155 @@ async fn archive_volumes_import_from_the_articles_read_for_their_headers() {
         assert!(read == video, "{} volumes map the member", files.len());
         assert_eq!(server.body_commands(), bodies, "{}", files[0].0);
     }
+}
+
+fn obfuscated_rar5(video: &[u8]) -> Vec<(String, Vec<u8>)> {
+    rar5_set("Clip.mkv", video, 3)
+        .into_iter()
+        .enumerate()
+        .map(|(i, v)| (format!("q{i}x7k2m9p4w"), v))
+        .collect()
+}
+
+/// Three volumes of eight articles each. The NZB still lists the article withheld
+/// from the provider, outside the default STAT sample.
+fn without_middle_tail(files: &[(String, Vec<u8>)]) -> (Vec<u8>, Vec<Article>, Article) {
+    let (xml, mut articles) = post_files(files, 100_000);
+    assert_eq!(articles.len(), 24);
+    let tail = articles.remove(15);
+    assert_eq!(tail.message_id, "v1-7@loopback");
+    (xml, articles, tail)
+}
+
+fn corrupt_crc(article: &mut Article) {
+    let wire = &mut article.wire;
+    let at = wire.windows(7).rposition(|w| w == b"pcrc32=").unwrap() + 7;
+    wire[at] = if wire[at] == b'0' { b'1' } else { b'0' };
+}
+
+#[tokio::test]
+async fn missing_or_corrupt_volume_tails_used_by_media_fail_before_sampling() {
+    let video = noisy_mkv(1025, 3 * 795_000);
+    let split = |name: &str, data: &[u8]| {
+        data.chunks(data.len().div_ceil(3))
+            .enumerate()
+            .map(|(i, part)| (format!("{name}.{:03}", i + 1), part.to_vec()))
+            .collect::<Vec<_>>()
+    };
+    for files in [
+        obfuscated_rar5(&video),
+        split("Clip.mkv", &video),
+        split("x.7z", &sevenzip(&[("Clip.mkv", &video)])),
+    ] {
+        let (xml, articles, mut tail) = without_middle_tail(&files);
+        corrupt_crc(&mut tail);
+        // STAT would still find the corrupt article, even at 100%.
+        for (corrupt, percent) in [(false, 5), (true, 5), (true, 100)] {
+            let mut hosted = articles.clone();
+            if corrupt {
+                hosted.push(tail.clone());
+            }
+            let (server, queue) = setup(hosted).await;
+            queue.update_rules(|r| r.check_percent = percent);
+            let history = run(&queue, queue.db(), &xml).await;
+            let case = format!("{} corrupt={corrupt} percent={percent}", files[0].0);
+            assert_eq!(history.status, JobStatus::Failed, "{case}");
+            assert!(
+                history
+                    .fail_message
+                    .unwrap()
+                    .starts_with("Missing articles: job.mkv"),
+                "{case}"
+            );
+            assert_eq!(server.body_commands(), 6, "{case}");
+            assert_eq!(server.body_counts()[&tail.message_id], 1, "{case}");
+            assert_eq!(server.stat_commands(), 0, "{case}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_missing_volume_tail_can_hold_closing_bytes_but_no_media() {
+    // The middle volume has a 44-byte prefix and an 8-byte end header. Move
+    // the end of the member from the article boundary to one byte past it.
+    for overlap in [0, 1] {
+        let video = noisy_mkv(1025, 3 * (700_000 - 44 + overlap));
+        let files = obfuscated_rar5(&video);
+        assert_eq!(files[1].1.len(), 700_008 + overlap);
+        let (xml, articles, _) = without_middle_tail(&files);
+        let (server, queue) = setup(articles).await;
+        let history = run(&queue, queue.db(), &xml).await;
+        if overlap == 0 {
+            assert_eq!(history.status, JobStatus::Completed);
+            let (read, faults) = read_clip(&server, queue.db()).await;
+            assert!(faults.is_empty(), "{faults:?}");
+            assert!(read == video);
+        } else {
+            assert_eq!(history.status, JobStatus::Failed);
+            assert!(
+                history
+                    .fail_message
+                    .unwrap()
+                    .starts_with("Missing articles: job.mkv")
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_second_provider_can_supply_a_missing_volume_tail() {
+    use tokio::io::AsyncReadExt as _;
+
+    let video = noisy_mkv(1025, 3 * 795_000);
+    let (xml, articles, tail) = without_middle_tail(&obfuscated_rar5(&video));
+    let primary = LoopbackServer::start(articles).await.unwrap();
+    let backup = LoopbackServer::start([tail]).await.unwrap();
+    let servers = [&primary, &backup];
+    let queue = queue_on(&servers).await;
+    let history = run(&queue, queue.db(), &xml).await;
+    assert_eq!(history.status, JobStatus::Completed);
+    assert_eq!(primary.body_commands(), 6);
+    assert_eq!(backup.body_commands(), 1);
+    let vfs = vfs_over(&servers, queue.db());
+    let (_, mut reader) = open(&vfs, "/content/tv/job/job.mkv").await;
+    let mut read = Vec::new();
+    reader.read_to_end(&mut read).await.unwrap();
+    assert!(read == video);
+}
+
+#[tokio::test]
+async fn a_missing_volume_tail_used_by_media_waits_for_par2() {
+    let video = noisy_mkv(1025, 3 * 795_000);
+    let (xml, articles, _) = without_middle_tail(&obfuscated_rar5(&video));
+    let (server, queue) = setup(articles).await;
+    queue.enable_par2();
+    let job = Submission {
+        file_name: "job.nzb",
+        category: "tv",
+        priority: 0,
+        post_processing: 0,
+    };
+    let id = queue.enqueue(&job, &xml).await.unwrap();
+    assert!(queue.process_next().await);
+    let db = queue.db();
+    assert!(db.history_entry(id).await.unwrap().is_none());
+    let queued = db.queue().await.unwrap();
+    assert_eq!(queued.len(), 1);
+    assert!(
+        queued[0]
+            .last_error
+            .as_deref()
+            .unwrap()
+            .starts_with("Waiting for PAR2 repair: Missing articles: job.mkv")
+    );
+    let repair = db
+        .par2_result(infinidysk_db::repair::Owner::Queue(id), false)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(repair.pending());
+    assert_eq!(server.body_commands(), 6);
+    assert_eq!(server.stat_commands(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1168,6 +1323,30 @@ async fn missing_media_fails_and_missing_sidecars_are_dropped() {
     assert_eq!(history.status, JobStatus::Failed);
     let reason = history.fail_message.unwrap();
     assert!(reason.starts_with("Missing articles: job.mkv"), "{reason}");
+}
+
+#[tokio::test]
+async fn a_corrupt_sidecar_tail_is_dropped_even_outside_the_sample() {
+    let mut sidecar = post("s", "Clip.srt", &[2; 4000], 1000);
+    let video = post("c", "Clip.mkv", &mkv(4000, 1), 1000);
+    let xml = nzb(&[
+        ("Clip.srt", &sidecar, 4000, 1000),
+        ("Clip.mkv", &video, 4000, 1000),
+    ]);
+    corrupt_crc(&mut sidecar[3]);
+    let hosted = [sidecar, video].concat();
+    // At 5% the miss adds a follow-up STAT for the video's first article.
+    // At 100% the failed BODY takes the place of the sidecar's last STAT.
+    for (percent, stats) in [(5, 6), (100, 7)] {
+        let (server, queue) = setup(hosted.clone()).await;
+        queue.update_rules(|r| r.check_percent = percent);
+        let db = queue.db();
+        let history = run(&queue, db, &xml).await;
+        assert_eq!(history.status, JobStatus::Completed);
+        assert!(meta(db, "/content/tv/job/job.mkv").await.is_some());
+        assert!(meta(db, "/content/tv/job/job.srt").await.is_none());
+        assert_eq!(server.stat_commands(), stats);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2964,17 +3143,7 @@ async fn inspect(queue: &Queue, xml: &[u8], password: Option<&str>) -> Inspectio
 
 /// The NZB and the articles of `files`, posted as one release.
 fn release_of(files: &[(&str, Vec<u8>)]) -> (Vec<u8>, Vec<Article>) {
-    let posted: Vec<_> = files
-        .iter()
-        .enumerate()
-        .map(|(i, (name, v))| (*name, post(&format!("v{i}"), name, v, 16 << 10), v.len()))
-        .collect();
-    let xml = nzb(&posted
-        .iter()
-        .map(|(n, a, len)| (*n, a.as_slice(), *len, 16 << 10))
-        .collect::<Vec<_>>());
-    let articles = posted.into_iter().flat_map(|(_, a, _)| a).collect();
-    (xml, articles)
+    post_files(files, 16 << 10)
 }
 
 /// Posts `files` as one release, inspects it, checks that nothing was stored, then
@@ -4840,4 +5009,94 @@ async fn the_import_observer_is_not_told_of_a_retry() {
     assert!(queued[0].retry_at.is_some(), "the job waits to retry");
     assert!(queue.db().history_entry(id).await.unwrap().is_none());
     assert!(seen.lock().unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn import_stat_sample_is_capped_below_full_and_uncapped_at_100_percent() {
+    // 1,500 segments: uncapped 5% would issue 75 STATs; capped import sample issues 64.
+    const SEGS: usize = 1_500;
+    const SEG_LEN: usize = 100;
+    let video = mkv(SEGS * SEG_LEN, 0x22);
+    let articles = post("big", "Movie.mkv", &video, SEG_LEN);
+    let xml = nzb(&[("Movie.mkv", &articles, video.len(), SEG_LEN)]);
+
+    // Default 5%: capped at IMPORT_SAMPLE_CAP (64) STATs.
+    let (server, queue) = setup(articles.clone()).await;
+    let db = queue.db().clone();
+    let history = run(&queue, &db, &xml).await;
+    assert_eq!(
+        history.status,
+        JobStatus::Completed,
+        "{:?}",
+        history.fail_message
+    );
+    assert_eq!(server.body_commands(), 2);
+    assert_eq!(server.stat_commands(), media::IMPORT_SAMPLE_CAP);
+
+    // 100%: uncapped so first health check proves every single segment.
+    let (server, queue) = setup(articles.clone()).await;
+    queue.update_rules(|r| r.check_percent = 100);
+    let db = queue.db().clone();
+    let history = run(&queue, &db, &xml).await;
+    assert_eq!(
+        history.status,
+        JobStatus::Completed,
+        "{:?}",
+        history.fail_message
+    );
+    assert_eq!(server.stat_commands(), SEGS);
+
+    // Contiguous 5% missing block in the middle is still caught by the 64-STAT cap.
+    let damaged: Vec<Article> = articles
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !(700..775).contains(i))
+        .map(|(_, a)| a.clone())
+        .collect();
+    let (_server, queue) = setup(damaged).await;
+    let db = queue.db().clone();
+    let history = run(&queue, &db, &xml).await;
+    assert_eq!(history.status, JobStatus::Failed);
+    assert!(
+        history
+            .fail_message
+            .as_deref()
+            .is_some_and(|m| m.contains("Missing articles")),
+        "{:?}",
+        history.fail_message
+    );
+
+    // Sidecar miss triggers the second pass while keeping both passes within the shared
+    // IMPORT_SAMPLE_CAP budget, dropping the dead sidecar and keeping the live sidecar.
+    let live_srt = post("ls", "Keep.srt", &[b'a'; 400], SEG_LEN);
+    let dead_srt = post("ds", "Drop.srt", &[b'b'; 400], SEG_LEN);
+    let multi_xml = nzb(&[
+        ("Movie.mkv", &articles, video.len(), SEG_LEN),
+        ("Keep.srt", &live_srt, 400, SEG_LEN),
+        ("Drop.srt", &dead_srt, 400, SEG_LEN),
+    ]);
+    // Keep Drop.srt's first and last segments (so layout succeeds) and drop its middle.
+    let hosted: Vec<Article> = [
+        articles,
+        live_srt,
+        vec![
+            dead_srt[0].clone(),
+            dead_srt[1].clone(),
+            dead_srt[3].clone(),
+        ],
+    ]
+    .concat();
+    let (server, queue) = setup(hosted).await;
+    let db = queue.db().clone();
+    let history = run(&queue, &db, &multi_xml).await;
+    assert_eq!(
+        history.status,
+        JobStatus::Completed,
+        "{:?}",
+        history.fail_message
+    );
+    assert!(meta(&db, "/content/tv/job/Movie.mkv").await.is_some());
+    assert!(meta(&db, "/content/tv/job/Keep.srt").await.is_some());
+    assert!(meta(&db, "/content/tv/job/Drop.srt").await.is_none());
+    assert_eq!(server.stat_commands(), media::IMPORT_SAMPLE_CAP);
 }

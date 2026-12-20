@@ -1,7 +1,7 @@
 //! Checks on the planned outputs: the STAT sample, the first health check and the media
 //! container checks.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use futures_util::{StreamExt as _, stream};
@@ -13,9 +13,9 @@ use super::articles::{join_all, stat};
 use super::progress::Step;
 use super::{Error, Job, Output, Verifier, Volume, failed, missing};
 
-/// STATs a sample of the outputs' segments; after a confirmed miss outside media, samples
-/// every output as well. An output with a miss is dropped, or fails the import when it is
-/// media; the first miss in media ends the check.
+/// Checks the outputs against failed layout reads and a STAT sample. A media miss
+/// fails the import immediately. A sidecar miss drops the file and triggers follow-up
+/// probes of the remaining outputs within the shared `import_sample_cap` below 100 %.
 pub(super) async fn check_articles(
     job: &Arc<Job>,
     outputs: Vec<Output>,
@@ -45,19 +45,44 @@ pub(super) async fn check_articles(
             used
         })
         .collect();
+    // A volume tail can fall outside the sample, and STAT can find a corrupt
+    // article. Count failed layout reads only where an output uses the article.
+    let mut missed: HashSet<usize> = job
+        .bodies()
+        .unavailable_tails
+        .iter()
+        .filter_map(|id| index.get(&Checked::Named(id)).copied())
+        .collect();
     drop(index);
     // Indexed by key: a set of every media segment cost more than the STATs.
     let mut fatal = vec![false; ids.len()];
-    for (_, used) in outputs
-        .iter()
-        .zip(&uses)
-        .filter(|(o, _)| o.path.last().and_then(|n| media::kind(n)).is_some())
-    {
+    for (output, used) in outputs.iter().zip(&uses).filter(|(o, _)| is_media(o)) {
+        if !missed.is_empty() && used.iter().any(|k| missed.contains(k)) {
+            job.step(Step::Checking, 0);
+            return Err(missing(&output.path.join("/")));
+        }
         for &k in used {
             fatal[k] = true;
         }
     }
-    let mut first = media::sample(ids.len(), percent);
+    // Below 100 %, both passes share one cap (`import_sample_cap`); when non-media
+    // outputs exist, reserve a quarter of that cap so a sidecar miss still has room for
+    // follow-up probes across the remaining outputs.
+    let cap = media::import_sample_cap(percent);
+    let has_sidecar = fatal.iter().any(|&f| !f);
+    let mut first = if percent >= 100 {
+        media::import_sample(ids.len(), percent)
+    } else if has_sidecar {
+        let first_cap = cap - cap / 4;
+        let want = media::import_sample_len(ids.len(), percent).min(first_cap);
+        media::spread(ids.len(), 3, 2, want)
+    } else {
+        media::import_sample(ids.len(), percent)
+    };
+    if !missed.is_empty() {
+        first.retain(|k| !missed.contains(k));
+    }
+    let first_sampled = first.len();
     first.extend(ids.iter().enumerate().filter_map(|(i, key)| {
         (match key {
             Checked::Omitted(_) => true,
@@ -68,22 +93,18 @@ pub(super) async fn check_articles(
     first.sort_unstable();
     first.dedup();
     job.step(Step::Checking, first.len() + 2 * media_outputs(&outputs));
-    let mut missed = stat_all(job, &ids, &first, &fatal).await?;
+    missed.extend(stat_all(job, &ids, &first, &fatal).await?);
     if !missed.is_empty() && !missed.iter().any(|&k| fatal[k]) {
         let probed: HashSet<usize> = first.into_iter().collect();
-        let more: Vec<usize> = uses
-            .iter()
-            .flat_map(|u| {
-                let n = u.len();
-                media::spread(n, 1, 1, 2 + n / 100)
-                    .into_iter()
-                    .map(|s| u[s])
-            })
-            .filter(|k| !probed.contains(k))
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        missed.extend(stat_all(job, &ids, &more, &fatal).await?);
+        let budget = if percent >= 100 {
+            usize::MAX
+        } else {
+            cap.saturating_sub(first_sampled)
+        };
+        let more = followup_probes(&outputs, &uses, &missed, &probed, budget);
+        if !more.is_empty() {
+            missed.extend(stat_all(job, &ids, &more, &fatal).await?);
+        }
     }
     let mut kept = Vec::with_capacity(outputs.len());
     let mut dropped = None;
@@ -103,6 +124,65 @@ pub(super) async fn check_articles(
         Some(error) if kept.is_empty() => Err(error),
         _ => Ok(kept),
     }
+}
+
+/// Picks up to `budget` unprobed segment indices across outputs that have not yet missed,
+/// prioritizing media outputs and interleaving round-robin so every output's edges are
+/// checked before any single output exhausts the budget.
+fn followup_probes(
+    outputs: &[Output],
+    uses: &[Vec<usize>],
+    missed: &HashSet<usize>,
+    probed: &HashSet<usize>,
+    budget: usize,
+) -> Vec<usize> {
+    if budget == 0 {
+        return Vec::new();
+    }
+    let mut lists: Vec<(bool, Vec<usize>)> = outputs
+        .iter()
+        .zip(uses)
+        .filter(|(_, u)| !u.iter().any(|k| missed.contains(k)))
+        .map(|(o, u)| {
+            let n = u.len();
+            // Allow +2 for head/tail that pass 1 may already have probed; the outer loop
+            // still caps total probes across all outputs at `budget`.
+            let count = (2 + n / 100).min(budget.saturating_add(2));
+            // Put both edge indices first before filtering already-probed segments, so an
+            // unchecked tail edge stays ahead of interior segments even when the head was
+            // already probed in pass 1.
+            let mut spread = media::spread(n, 1, 1, count);
+            if spread.len() > 2 {
+                let last = spread.pop().expect("spread has at least 3 elements");
+                spread.insert(1, last);
+            }
+            let picks: Vec<usize> = spread
+                .into_iter()
+                .map(|s| u[s])
+                .filter(|k| !probed.contains(k))
+                .collect();
+            (is_media(o), picks)
+        })
+        .filter(|(_, picks)| !picks.is_empty())
+        .collect();
+    lists.sort_by_key(|(media, _)| !*media);
+    let mut seen = HashSet::new();
+    let mut more = Vec::new();
+    let max_len = lists.iter().map(|(_, p)| p.len()).max().unwrap_or(0);
+    'outer: for step in 0..max_len {
+        for (_, picks) in &lists {
+            if let Some(&k) = picks.get(step)
+                && seen.insert(k)
+            {
+                more.push(k);
+                if more.len() == budget {
+                    break 'outer;
+                }
+            }
+        }
+    }
+    more.sort_unstable();
+    more
 }
 
 /// A segment as the check names it, borrowed from the outputs: a release can list tens of
@@ -305,3 +385,68 @@ fn signature(name: &str) -> Option<(u64, Signature)> {
 }
 
 type Signature = fn(&[u8]) -> bool;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::import::{NameSource, Origin};
+    use infinidysk_core::{NzbFile, Segments};
+
+    fn output(name: &str) -> Output {
+        Output {
+            path: vec![name.to_owned()],
+            meta: FileMeta::Nzb(NzbFile {
+                segments: Segments::default(),
+                proof: None,
+            }),
+            origin: Origin {
+                source: NameSource::Subject,
+                set: None,
+            },
+        }
+    }
+
+    #[test]
+    fn followup_probes_prioritize_media_and_unchecked_edges_within_budget() {
+        let outputs = [output("Keep.srt"), output("Drop.srt"), output("Clip.mkv")];
+        let uses = vec![
+            (0..100).collect(),
+            (100..104).collect(),
+            (104..204).collect(),
+        ];
+        // `Drop.srt` already missed (`102`); `Clip.mkv`'s head (`104`) was probed in pass 1.
+        let missed = HashSet::from([102]);
+        let probed = HashSet::from([102, 104]);
+
+        // Budget 1: media's unchecked tail edge (`203`) beats both media's interior (`154`)
+        // and non-media's head (`0`).
+        assert_eq!(followup_probes(&outputs, &uses, &missed, &probed, 1), [203]);
+        // Budget 2: round-robin reaches `Keep.srt`'s head edge (`0`) before `Clip.mkv`'s
+        // interior (`154`).
+        assert_eq!(
+            followup_probes(&outputs, &uses, &missed, &probed, 2),
+            [0, 203]
+        );
+        // Budget 3: next round visits media (`154`) ahead of `Keep.srt`'s tail (`99`).
+        assert_eq!(
+            followup_probes(&outputs, &uses, &missed, &probed, 3),
+            [0, 154, 203]
+        );
+        // Budget 4: includes `Keep.srt`'s tail (`99`) and skips already-missed `Drop.srt`.
+        assert_eq!(
+            followup_probes(&outputs, &uses, &missed, &probed, 4),
+            [0, 99, 154, 203]
+        );
+        // When both media edges (`104`, `203`) were already probed, a tight budget of 1
+        // still reaches media's interior (`154`) instead of starving on edge-only spread.
+        let both_edges = HashSet::from([102, 104, 203]);
+        assert_eq!(
+            followup_probes(&outputs, &uses, &missed, &both_edges, 1),
+            [154]
+        );
+        assert_eq!(
+            followup_probes(&outputs, &uses, &missed, &probed, 0),
+            Vec::<usize>::new()
+        );
+    }
+}

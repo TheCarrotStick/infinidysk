@@ -68,7 +68,7 @@ jobs:
           re_rust='^(crates/|vendor/|providers/|release-keys/|\.cargo/|version\.txt$|CHANGELOG\.md$|(.*/)?Cargo\.toml$|Cargo\.lock$|rust-toolchain\.toml$|clippy\.toml$|\.github/scripts/(pack-archive|sign-archives)\.sh$|\.github/workflows/ci\.yml$)'
           re_deps='^((.*/)?Cargo\.toml$|Cargo\.lock$|deny\.toml$|\.cargo/|\.github/workflows/ci\.yml$)'
           re_ui='^(ui/|\.github/workflows/ci\.yml$)'
-          re_charts='^(charts/|crates/(infinidysk|db|core|nntp|webdav)/|providers/|\.github/scripts/test-helm\.py$|\.github/workflows/ci\.yml$)'
+          re_charts='^(charts/|crates/(infinidysk|db|core|nntp|webdav)/|providers/|\.github/scripts/(test-helm\.py|requirements\.txt)$|\.github/workflows/ci\.yml$)'
           re_scripts='^(\.github/scripts/|release-keys/|\.github/workflows/ci\.yml$)'
           re_docker='^(Dockerfile$|\.dockerignore$)'
           re_fuzz='^(fuzz/|crates/(archive|nntp|par2|queue|core)/|vendor/|Cargo\.toml$|Cargo\.lock$|\.gitattributes$|\.github/workflows/ci\.yml$)'
@@ -159,6 +159,30 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends minisign
       - run: cargo test --workspace --locked
 
+  # Provider outages and reader playback on turmoil's simulated network
+  # (crates/nntp/tests/sim.rs, crates/stream/tests/sim.rs). The simulation cfg swaps the
+  # socket and the clocks, so it has its own cache, which sim.yml shares.
+  test-sim:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    # A pull request builds without the cache, which only main saves.
+    timeout-minutes: 25
+    env:
+      RUSTFLAGS: --cfg turmoil --cfg tokio_unstable
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: linux-sim
+          env-vars: CARGO_PROFILE_DEV_DEBUG RUSTFLAGS
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo clippy -p infinidysk-core -p infinidysk-testkit -p infinidysk-nntp -p infinidysk-stream --lib --test sim --locked -- -D warnings
+      - run: cargo test -p infinidysk-nntp -p infinidysk-stream --test sim --locked
+
   test-linux-arm64:
     needs: changes
     if: needs.changes.outputs.rust == 'true'
@@ -219,7 +243,7 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install
-      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: cargo-deny
       # A new advisory arrives without a commit of ours; advisories.yml checks those.
@@ -242,6 +266,49 @@ jobs:
       - run: npm ci && npm run build && npm test && npm run i18n
         working-directory: ui
 
+  # Browser tests of the admin UI against the real server. Not in `ci-gate` yet: the job joins
+  # it after 20 green runs in a row on main.
+  e2e:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.ui == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # No npm cache here: this job writes no cache at all.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+      # A debug binary reads ui/dist when it runs, so the UI is built in this checkout.
+      - run: npm ci && npm run build
+        working-directory: ui
+      - name: Type-check the browser tests
+        run: npx tsc -p e2e/tsconfig.json
+        working-directory: ui
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: linux-debug
+          env-vars: CARGO_PROFILE_DEV_DEBUG
+          save-if: false
+      - run: cargo build --locked --bin infinidysk
+      - name: Install the browser
+        run: npx playwright install --with-deps --only-shell chromium
+        working-directory: ui
+      - name: Run the browser tests
+        run: npx playwright test
+        working-directory: ui
+      # The report holds the traces, the screenshots and each failed test's server.log. No database is uploaded.
+      - name: Upload the report
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-report
+          path: ui/playwright-report
+          retention-days: 7
+
   helm:
     needs: changes
     if: needs.changes.outputs.charts == 'true'
@@ -257,7 +324,7 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.13'
-      - run: python -m pip install PyYAML==6.0.3
+      - run: python -m pip install -r .github/scripts/requirements.txt
       - run: helm lint charts/infinidysk --strict --kube-version 1.31.0
       - name: Check chart rendering
         run: python .github/scripts/test-helm.py
@@ -379,7 +446,7 @@ jobs:
           fi
           echo "RUSTUP_TOOLCHAIN=$channel" >> "$GITHUB_ENV"
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt
-      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: cargo-fuzz
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
