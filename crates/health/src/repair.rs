@@ -445,7 +445,14 @@ impl Health {
             return Ok(());
         };
         match remover(item).await {
-            LinkRemoval::Removed | LinkRemoval::NoLink => Ok(()),
+            LinkRemoval::Removed => {
+                tracing::info!(target: TARGET, path = %item.path, "removed the library link before a re-search");
+                Ok(())
+            }
+            LinkRemoval::NoLink => {
+                tracing::info!(target: TARGET, path = %item.path, "no library link to remove before a re-search");
+                Ok(())
+            }
             LinkRemoval::Failed(reason) => {
                 tracing::warn!(target: TARGET, path = %item.path, reason, "could not remove the library links before a re-search");
                 Err(arr::Error::LinkRemoval(reason))
