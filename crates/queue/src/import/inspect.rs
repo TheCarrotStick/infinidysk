@@ -519,9 +519,9 @@ impl Inspector {
     }
 
     /// Reads `nzb` as an import does, without the checks that read media content: the
-    /// existence sample, media readiness and the first health check. Names use `release`
-    /// and `rules.blocklist`; encrypted archives open with `password`. Provider misses
-    /// are not remembered.
+    /// optional offset verification, existence sample, media readiness and first health check.
+    /// Names use `release` and `rules.blocklist`. Encrypted archives open with `password`.
+    /// Provider misses are not remembered.
     pub async fn inspect(
         &mut self,
         client: &Arc<Client>,
@@ -541,7 +541,7 @@ impl Inspector {
         } else {
             let planning = async {
                 let (outputs, _) =
-                    plan(job, nzb, rules.check_percent, started, &mut timings).await?;
+                    plan(job, nzb, rules.check_percent, started, &mut timings, &[]).await?;
                 // An import stops at an unreadable member before it looks for an NZB file.
                 let inner = if job.went_past() {
                     None
@@ -997,6 +997,7 @@ mod tests {
             inspection: Some(Arc::clone(&Inspector::default().run)),
             requests: tokio::sync::Semaphore::new(CONCURRENCY),
             progress: Arc::new(Progress::default()),
+            verify_article_offsets: false,
             blocklist: vec![],
             bodies: Mutex::default(),
             password: None,

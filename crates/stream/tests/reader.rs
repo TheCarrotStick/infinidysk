@@ -1109,6 +1109,49 @@ async fn a_prefetched_segment_streams_in_before_it_becomes_the_head() {
     assert!(waited < Duration::from_millis(200), "{waited:?}");
 }
 
+#[tokio::test]
+async fn a_final_article_gets_one_retry_after_a_transfer_timeout() {
+    let corpus = Corpus::generate(1025, 2, ARTICLE_SIZE);
+    let id = &corpus.articles[0].message_id;
+    for (offset, fail_again) in [(0, false), (0, true), (ARTICLE_SIZE - 1, false)] {
+        let server = LoopbackServer::start(corpus.articles.clone())
+            .await
+            .unwrap();
+        // Keep the connection open past its timeout, below the transfer hedge delay.
+        let (arrived, _hold) = server.drop_midway(id);
+        let (client, layout) = setup_timed(&corpus, &[&server], Duration::from_millis(400));
+        let trace = Arc::new(Trace::new(256));
+        let mut reader = SegmentReader::new(client, layout, 2).with_trace(Arc::clone(&trace));
+        reader.set_end(ARTICLE_SIZE as u64);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut data = vec![0; ARTICLE_SIZE];
+            // A seek past the held prefix cannot serve anything before the retry.
+            reader.seek(SeekFrom::Start(offset as u64)).await.unwrap();
+            reader.read_exact(&mut data[offset..=offset]).await.unwrap();
+            arrived.await.unwrap();
+            let _second = fail_again.then(|| server.drop_midway(id));
+            let result = reader.read_exact(&mut data[offset + 1..]).await;
+            if fail_again {
+                let error = result.unwrap_err();
+                assert!(matches!(
+                    error
+                        .get_ref()
+                        .and_then(|e| e.downcast_ref::<Arc<infinidysk_nntp::Error>>())
+                        .map(AsRef::as_ref),
+                    Some(infinidysk_nntp::Error::Timeout)
+                ));
+            } else {
+                result.unwrap();
+                assert_eq!(data[offset..], corpus.data[offset..ARTICLE_SIZE]);
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(trace.summary().hedges, 0);
+        assert_eq!(server.body_counts()[id], 2);
+    }
+}
+
 /// A connection that drops mid-body is retried on the same provider, and a read that
 /// already served the first copy's bytes continues with the retry's identical bytes.
 #[tokio::test(start_paused = true)]
@@ -4440,4 +4483,49 @@ async fn high_rtt_loopback_ramping_caps_wire_depth_then_unlocks_full_pipeline() 
         peak_busy_steady > 20,
         "steady-state sequential read past 12 MB must unlock pipelining (>20 busy), got {peak_busy_steady}"
     );
+}
+
+#[tokio::test]
+async fn seeded_seeks_preserve_bytes_when_leaving_a_held_prefetch() {
+    let corpus = Corpus::generate(1025, 32, ARTICLE_SIZE);
+    let server = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+    let (client, layout) = setup(&corpus, &server);
+    let (arrived, release) = server.hold_article(&corpus.articles[1].message_id);
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let mut reader = SegmentReader::new(client, layout, 4);
+        let mut buf = vec![0; 2 * ARTICLE_SIZE];
+        reader.read_exact(&mut buf[..1]).await.unwrap();
+        assert_eq!(buf[0], corpus.data[0]);
+        arrived.await.unwrap();
+
+        // Leave the window while its second article is still in flight.
+        let far = 24 * ARTICLE_SIZE - 1;
+        reader.seek(SeekFrom::Start(far as u64)).await.unwrap();
+        reader.read_exact(&mut buf[..2]).await.unwrap();
+        assert_eq!(buf[..2], corpus.data[far..far + 2]);
+        let _ = release.send(());
+
+        // The corpus also supplies reproducible random offsets and lengths. Alternate
+        // jumps with sequential reads so the window has to both reset and advance.
+        for sample in corpus.data[..96].as_chunks::<4>().0 {
+            let start = usize::from(sample[0]) % 30 * ARTICLE_SIZE
+                + usize::from(u16::from_le_bytes([sample[1], sample[2]])) % ARTICLE_SIZE;
+            reader.seek(SeekFrom::Start(start as u64)).await.unwrap();
+            let len = (1 + usize::from(sample[3])) * 64;
+            for at in [start, start + len] {
+                reader.read_exact(&mut buf[..len]).await.unwrap();
+                assert_eq!(buf[..len], corpus.data[at..at + len], "offset {at}");
+            }
+        }
+        reader
+            .seek(SeekFrom::Start(ARTICLE_SIZE as u64))
+            .await
+            .unwrap();
+        reader.read_exact(&mut buf).await.unwrap();
+        assert_eq!(buf, corpus.data[ARTICLE_SIZE..3 * ARTICLE_SIZE]);
+    })
+    .await
+    .expect("seeks and prefetch must make progress");
 }

@@ -261,7 +261,7 @@ async fn plan_cached(
         None,
         false,
     );
-    let (outputs, _) = plan(&job, &nzb, 0, Instant::now(), &mut Timings::default())
+    let (outputs, _) = plan(&job, &nzb, 0, Instant::now(), &mut Timings::default(), &[])
         .await
         .unwrap();
     (server, job, nzb, outputs)
@@ -485,7 +485,7 @@ async fn blocked_file_sharing_a_first_article_preserves_the_wanted_body() {
     let mut blocked = nzb.files[0].clone();
     blocked.subject = "a.nfo".into();
     nzb.files.push(blocked);
-    let (outputs, _) = plan(&job, &nzb, 0, Instant::now(), &mut Timings::default())
+    let (outputs, _) = plan(&job, &nzb, 0, Instant::now(), &mut Timings::default(), &[])
         .await
         .unwrap();
     let [output] = &outputs[..] else {
@@ -577,6 +577,7 @@ async fn omitted_import_checks_and_member_reads_keep_distinct_posted_identities(
         inspection: None,
         requests: Semaphore::new(CONCURRENCY),
         progress: Arc::new(Progress::default()),
+        verify_article_offsets: false,
         blocklist: vec![],
         bodies: Mutex::default(),
         password: None,
@@ -946,6 +947,7 @@ async fn key_derivations_wait_for_a_free_slot() {
         repair: false,
         requests: Semaphore::new(CONCURRENCY),
         progress: Arc::new(Progress::default()),
+        verify_article_offsets: false,
         blocklist: Vec::new(),
         bodies: Mutex::default(),
         password: Some("secret".to_owned()),
@@ -990,6 +992,7 @@ async fn a_dropped_key_derivation_frees_its_slot() {
         repair: false,
         requests: Semaphore::new(CONCURRENCY),
         progress: Arc::new(Progress::default()),
+        verify_article_offsets: false,
         blocklist: Vec::new(),
         bodies: Mutex::default(),
         password: Some("p".repeat(4096)),
@@ -1248,4 +1251,47 @@ async fn a_stream_opening_shrinks_the_window_before_a_free_grant_or_handoff() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn an_omitted_range_needs_one_posting_for_its_protected_file() {
+    let index = include_bytes!("../../../par2/tests/fixtures/set.par2");
+    let set = infinidysk_par2::read(index);
+    let file = set.files.iter().find(|f| f.length == 100_000).unwrap();
+    let bytes: Vec<u8> = (0..100_000usize)
+        .map(|i| ((i * 31 + i / 251) % 256).to_le_bytes()[0])
+        .collect();
+    let (_server, job, nzb, _) = plan_posted(
+        &[
+            ("a.bin".into(), bytes.clone()),
+            ("b.bin".into(), bytes),
+            ("set.par2".into(), index.to_vec()),
+        ],
+        20_000,
+    )
+    .await;
+    let key = Omitted {
+        nzb: BlobId::new(),
+        generation: 0,
+        set: set.set_id.unwrap(),
+        file: file.id,
+        file_length: file.length,
+        range: ByteRange {
+            start: 40_000,
+            end: 60_000,
+        },
+    };
+    // Without the ownership check both complete postings would be accepted.
+    let result = plan(
+        &job,
+        &nzb,
+        0,
+        Instant::now(),
+        &mut Timings::default(),
+        &[key],
+    )
+    .await;
+    assert!(
+        matches!(result, Err(Error::Missing(reason)) if reason.ends_with("the NZB lacks segments of this file"))
+    );
 }

@@ -87,6 +87,9 @@ pub(crate) struct Disk {
     skipped: AtomicU64,
     failed: AtomicU64,
     warned: Mutex<Warned>,
+    /// One reference per queued or running timestamp update, plus the disk's own.
+    #[cfg(feature = "bench")]
+    pub(crate) touches: Arc<()>,
 }
 
 /// Limits the warning about unreadable files to one per [`WARN_EVERY`].
@@ -283,6 +286,8 @@ impl Disk {
                 skipped: AtomicU64::new(0),
                 failed: AtomicU64::new(0),
                 warned: Mutex::default(),
+                #[cfg(feature = "bench")]
+                touches: Arc::default(),
             });
             owners.retain(|(_, disk)| disk.strong_count() > 0);
             owners.push((dir, Arc::downgrade(&disk)));
@@ -290,14 +295,17 @@ impl Disk {
         };
         let weak = Arc::downgrade(&disk);
         let (dir, ours) = (disk.dir.clone(), disk.tmp_suffix.clone());
-        tokio::spawn(async move {
+        infinidysk_nntp::spawn_named("disk-cache-scan", async move {
             scan(weak.clone(), dir, ours).await;
             if let Some(disk) = weak.upgrade() {
                 disk.indexing.store(false, Ordering::Release);
             }
         });
-        tokio::spawn(write_behind(Arc::downgrade(&disk), queue));
-        tokio::spawn(sweep(Arc::downgrade(&disk)));
+        infinidysk_nntp::spawn_named(
+            "disk-cache-writer",
+            write_behind(Arc::downgrade(&disk), queue),
+        );
+        infinidysk_nntp::spawn_named("disk-cache-sweep", sweep(Arc::downgrade(&disk)));
         Ok(disk)
     }
 
@@ -457,8 +465,14 @@ impl Disk {
             drop(index);
         }
         // The next run's scan reads recency back from the file time.
+        #[cfg(feature = "bench")]
+        let touch = Arc::clone(&self.touches);
         tokio::task::spawn_blocking(move || {
-            std::fs::File::open(path).and_then(|file| file.set_modified(SystemTime::now()))
+            let result =
+                std::fs::File::open(path).and_then(|file| file.set_modified(SystemTime::now()));
+            #[cfg(feature = "bench")]
+            drop(touch);
+            result
         });
         Some(data)
     }
