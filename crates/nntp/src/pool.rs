@@ -809,6 +809,16 @@ pub(crate) enum Command {
     Stat,
 }
 
+/// Which results a request can add to the shared caches.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CachePolicy {
+    Normal,
+    /// Cache successful bodies, but leave misses retryable.
+    SkipMiss,
+    /// Remember misses, but keep scan bodies out of the playback cache.
+    SkipBody,
+}
+
 /// Who a request is for, so its completion lands in the right counters and trace.
 #[derive(Clone)]
 pub(crate) struct Tag {
@@ -827,8 +837,9 @@ pub(crate) struct Tag {
     pub(crate) sink: Option<Arc<OnceLock<BodySink>>>,
     /// A hedge waits for a fresh connection and avoids the stalled socket.
     pub(crate) hedge: Option<HedgeHint>,
-    /// A provider's miss is remembered, so later requests skip that provider.
-    pub(crate) remember: bool,
+    pub(crate) cache: CachePolicy,
+    /// A one-time import must be able to retry after a quota reset.
+    pub(crate) migration: bool,
     /// Blocking vs read-ahead priority for playback stream requests; `None` treats a
     /// stream request as blocking.
     pub(crate) demand: Option<Demand>,
@@ -851,7 +862,8 @@ impl Tag {
         expect: None,
         sink: None,
         hedge: None,
-        remember: true,
+        cache: CachePolicy::Normal,
+        migration: false,
         demand: None,
         ramping: false,
         run: None,
@@ -3842,7 +3854,7 @@ impl Pool {
             reply: None,
             tag: Tag {
                 workload: Workload::Queue,
-                remember: false,
+                cache: CachePolicy::SkipMiss,
                 ..Tag::UNTRACKED
             },
             started: Instant::now(),
@@ -4153,8 +4165,8 @@ impl Slot {
             }
         };
         let task = match spawn_handle {
-            Some(handle) => handle.spawn(worker_fut),
-            None => tokio::spawn(worker_fut),
+            Some(handle) => crate::spawn_named_on("nntp-connection", &handle, worker_fut),
+            None => crate::spawn_named("nntp-connection", worker_fut),
         };
         state.failed_at = None;
         state.connect_error = None;
@@ -4502,7 +4514,7 @@ fn try_migrate(
         drop(pool);
         return state.conn.attach_tcp().ok().map(|()| state);
     };
-    let task = target.handle().spawn(async move {
+    let task = crate::spawn_named_on("nntp-connection", target.handle(), async move {
         if let Ok(mut migrated) = take.await
             && migrated.conn.attach_tcp().is_ok()
         {

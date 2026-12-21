@@ -79,6 +79,36 @@ fn client(server: &LoopbackServer) -> Arc<Client> {
     }]))
 }
 
+fn two_providers(first: &LoopbackServer, second: &LoopbackServer) -> Arc<Client> {
+    let pool = |server: &LoopbackServer| {
+        Pool::new(
+            Endpoint::new(
+                "127.0.0.1",
+                server.addr().port(),
+                TlsMode::Plain,
+                None,
+                Duration::from_secs(3),
+            )
+            .expect("loopback endpoint"),
+            PoolConfig {
+                max_connections: 4,
+                pipeline_depth: 4,
+                idle_timeout: Duration::from_secs(3),
+                min_connections: 0,
+            },
+            Downloads::new(32),
+        )
+        .expect("loopback pool")
+    };
+    Arc::new(Client::new([0, 1].map(|priority| Provider {
+        pool: pool(if priority == 0 { first } else { second }),
+        key: format!("p{priority}"),
+        name: String::new(),
+        priority,
+        backbone: None,
+    })))
+}
+
 fn limits() -> Limits {
     Limits {
         requests: 100,
@@ -3525,33 +3555,7 @@ async fn a_second_provider_and_omitted_parts_do_not_stop_the_read() {
         .await
         .unwrap();
     let second = LoopbackServer::start(release.serve(&[])).await.unwrap();
-    let pool = |server: &LoopbackServer| {
-        Pool::new(
-            Endpoint::new(
-                "127.0.0.1",
-                server.addr().port(),
-                TlsMode::Plain,
-                None,
-                Duration::from_secs(3),
-            )
-            .unwrap(),
-            PoolConfig {
-                max_connections: 4,
-                pipeline_depth: 4,
-                idle_timeout: Duration::from_secs(3),
-                min_connections: 0,
-            },
-            Downloads::new(32),
-        )
-        .unwrap()
-    };
-    let both = Arc::new(Client::new([0, 1].map(|priority| Provider {
-        pool: pool(if priority == 0 { &first } else { &second }),
-        key: format!("p{priority}"),
-        name: String::new(),
-        priority,
-        backbone: None,
-    })));
+    let both = two_providers(&first, &second);
     let run = run_case(
         &both,
         &first,
@@ -4329,5 +4333,626 @@ mod kept {
         );
         let captured = result.captured.expect("capture was asked for");
         assert!(captured.critical.is_none() && captured.recovery.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_repeated_or_reposted_part_leaves_only_the_real_gap() {
+    for order in [[0, 4, 1, 3, 4], [0, 1, 3, 4, 4]] {
+        for repost in [false, true] {
+            let mut a = post("a", "a.bin", &data(100_000), 20_000);
+            let b = post("b", "b.bin", &data(8192), 3000);
+            let mut listed = order.map(|i| a[i].clone());
+            a.remove(2);
+            if repost {
+                let extra = &mut listed[order.iter().position(|&i| i == 4).unwrap()];
+                extra.message_id = "extra@test".to_owned();
+                a.push(extra.clone());
+            }
+            let nzb = document(&[("one", &listed), ("two", &b)]);
+            let server = LoopbackServer::start(a.iter().chain(&b).cloned())
+                .await
+                .unwrap();
+            let reader = metadata();
+            let set = reader
+                .repair_set(infinidysk_par2::read(INDEX).set_id.unwrap())
+                .unwrap();
+            let layouts = resolve(
+                &client(&server),
+                &nzb,
+                &set,
+                limits(),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+            let parts = layouts.iter().find(|l| l.file() == 0).unwrap().articles();
+            assert_eq!(parts.len(), 5);
+            assert_eq!(parts[1].id.as_ref(), Some(&a[1].message_id));
+            assert_eq!(parts[1].range, 20_000..40_000);
+            assert_eq!(parts[2].range, 40_000..60_000);
+            assert_eq!(parts[2].id, None);
+            assert_eq!(parts[2].damage, Some(Damage::Omitted));
+            assert_eq!(parts.iter().filter(|p| p.damage.is_some()).count(), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn repaired_omission_survives_queue_retry_and_reopening_the_file() {
+    repair_duplicate(Duplicate::Repeated, None, 20_000, 100_000, 40_000).await;
+    // A short tail listed twice understates the protected length on retry.
+    repair_duplicate(Duplicate::Repeated, None, 20_000, 92_000, 40_000).await;
+    repair_duplicate(Duplicate::Repeated, None, 8_000, 100_000, 40_000).await;
+}
+
+#[tokio::test]
+async fn an_omitted_first_article_supplies_the_header_on_retry() {
+    repair_duplicate(Duplicate::Repeated, None, 20_000, 100_000, 0).await;
+    repair_duplicate(Duplicate::Repeated, Some(0), 8_000, 100_000, 0).await;
+}
+
+#[tokio::test]
+async fn a_repaired_repost_refreshes_the_stored_layout_and_survives_restart() {
+    repair_duplicate(Duplicate::Repost, None, 20_000, 100_000, 40_000).await;
+}
+
+#[tokio::test]
+async fn offset_verification_waits_for_repair_before_publishing_a_repost() {
+    repair_duplicate(Duplicate::VerifiedRepost, None, 20_000, 100_000, 40_000).await;
+}
+
+#[path = "support/sevenzip.rs"]
+mod archive_fixture;
+
+#[tokio::test]
+async fn a_stored_member_reads_across_the_repaired_omission() {
+    repair_duplicate(Duplicate::Repeated, Some(0), 20_000, 100_000, 40_000).await;
+    repair_duplicate(Duplicate::Repost, Some(0), 20_000, 100_000, 40_000).await;
+    // Reading the signature of the second member exposes the repost at
+    // import. Repair must belong to the queue before any item exists.
+    repair_duplicate(Duplicate::Repost, Some(20_000), 20_000, 100_000, 40_000).await;
+}
+
+#[derive(PartialEq, Eq)]
+enum Duplicate {
+    Repeated,
+    Repost,
+    VerifiedRepost,
+}
+
+#[allow(clippy::unwrap_used)] // Test setup and assertions shared by the delivery cases.
+async fn repair_duplicate(
+    listing_kind: Duplicate,
+    padding: Option<usize>,
+    size: usize,
+    length: usize,
+    offset: usize,
+) {
+    use infinidysk_core::{ItemId, blob};
+    use infinidysk_db::{Db, JobStatus, repair::Owner};
+    use infinidysk_nntp::{RepairKey, patch::Store};
+    use infinidysk_queue::{Queue, Submission, repair};
+
+    let mut bytes = data(length);
+    bytes[..4].copy_from_slice(&[0x1a, 0x45, 0xdf, 0xa3]);
+    let (name, posted) = if let Some(padding) = padding {
+        let pad = vec![0; padding];
+        let pack = |data: &[u8]| {
+            if pad.is_empty() {
+                archive_fixture::sevenzip(&[("clip.mkv", data)])
+            } else {
+                archive_fixture::sevenzip(&[("padding.bin", &pad), ("clip.mkv", data)])
+            }
+        };
+        let overhead = pack(&bytes).len() - bytes.len();
+        bytes.truncate(bytes.len() - overhead);
+        ("data.7z", pack(&bytes))
+    } else {
+        ("clip.mkv", bytes.clone())
+    };
+    assert_eq!(posted.len(), length);
+    let blocks = posted
+        .as_chunks::<4000>()
+        .0
+        .iter()
+        .map(|block| block.to_vec())
+        .collect();
+    let set = build_set(&[(name, blocks)], 1, &[0, 1, 2, 3, 4]);
+    let parts = post("a", name, &posted, size);
+    let mut listing = parts.clone();
+    let gap = offset / size;
+    listing.remove(gap);
+    let duplicate = gap.min(1);
+    listing.insert(duplicate, parts.last().unwrap().clone());
+    // Copies of the header and the second part under other IDs.
+    let copies: Vec<_> = if offset == 0 {
+        [("head@test", &parts[0]), ("copy@test", &parts[1])]
+            .map(|(id, article)| {
+                let mut article = article.clone();
+                id.clone_into(&mut article.message_id);
+                article
+            })
+            .into()
+    } else {
+        Vec::new()
+    };
+    let mut served = parts
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, a)| (i != gap).then_some(a))
+        .collect::<Vec<_>>();
+    if listing_kind != Duplicate::Repeated {
+        "extra@test".clone_into(&mut listing[duplicate].message_id);
+        served.push(listing[duplicate].clone());
+    }
+    let index = post("p", "set.par2", &set.index, 20_000);
+    let rows = post("r", "set.vol0+5.par2", &set.recovery.concat(), 20_000);
+    let subject = if padding.is_some() && offset == 0 {
+        "source.bin"
+    } else {
+        name
+    };
+    let mut xml = document_xml(&[
+        (subject, &listing),
+        ("set.par2", &index),
+        ("set.vol0+5.par2", &rows),
+    ]);
+    for article in listing.iter().chain(&index).chain(&rows) {
+        xml = xml.replacen(
+            "bytes=\"1\"",
+            &format!("bytes=\"{}\"", article.wire.len()),
+            1,
+        );
+    }
+    // A different posting of the same length for the retry identity checks.
+    let other = if offset == 0 {
+        let mut other = bytes.clone();
+        other.resize(length, 0);
+        other[3 * size] ^= 1;
+        post("other", "other.mkv", &other, size)
+    } else {
+        Vec::new()
+    };
+    served.extend(other.iter().chain(&copies).cloned());
+    let server = LoopbackServer::start(served.into_iter().chain(index).chain(rows))
+        .await
+        .unwrap();
+    let root = std::env::temp_dir().join(format!("infinidysk-omitted-{}", ItemId::new()));
+    std::fs::create_dir(&root).unwrap();
+    let _cleanup = Cleanup(root.clone());
+    let url = format!("sqlite:{}", root.join("data.sqlite").display());
+    let db = Db::connect(&url).await.unwrap();
+    let store = Store::open(&root.join("store"), 1_000_000).unwrap();
+    let install = |client: &Client, db: &Db, store: Store| {
+        let db = db.clone();
+        client.set_repairs(Box::new(move |key| {
+            let RepairKey::Omitted(key) = key else {
+                return None;
+            };
+            let (db, store, key) = (db.clone(), store.clone(), *key);
+            Some(Box::pin(async move {
+                Ok(db
+                    .omitted_patch(&key)
+                    .await
+                    .unwrap()
+                    .map(|patch| store.read(&patch).unwrap()))
+            }))
+        }));
+    };
+    let pool = client(&server);
+    install(&pool, &db, store.clone());
+    let queue = Queue::new(db.clone(), Arc::clone(&pool));
+    queue.enable_par2();
+    if listing_kind == Duplicate::VerifiedRepost {
+        queue.update_rules(|rules| rules.verify_article_offsets = true);
+    }
+    let id = queue
+        .enqueue(
+            &Submission {
+                file_name: "input.nzb",
+                category: "tv",
+                priority: 0,
+                post_processing: 0,
+            },
+            xml.as_bytes(),
+        )
+        .await
+        .unwrap();
+    assert!(queue.process_next().await);
+    let after_import = listing_kind == Duplicate::Repost && padding.unwrap_or_default() == 0;
+    let (owner, metadata) = if after_import {
+        let item = db
+            .item_by_path("/content/tv/input/input.mkv")
+            .await
+            .unwrap()
+            .unwrap();
+        let raw = db.blob(item.meta_blob.unwrap()).await.unwrap().unwrap();
+        let owner = Owner::Item(item.id);
+        db.request_par2(owner, false, infinidysk_db::now_ms())
+            .await
+            .unwrap();
+        (owner, Some(blob::decode_meta(&raw).unwrap()))
+    } else {
+        assert!(db.history_entry(id).await.unwrap().is_none());
+        assert!(
+            db.item_by_path("/content/tv/input/input.mkv")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        (Owner::Queue(id), None)
+    };
+    let job = db
+        .claim_par2(infinidysk_db::now_ms())
+        .await
+        .unwrap()
+        .unwrap();
+    let source = db.repair_source(owner).await.unwrap().unwrap();
+    let nzb = Arc::new(nzb::parse(xml.as_bytes()).unwrap());
+    let cancel = CancellationToken::new();
+    let (reader, remaining, _) = repair::discover(&pool, &nzb, limits(), &cancel)
+        .await
+        .unwrap();
+    let result = repair::execute(
+        &pool,
+        nzb,
+        Arc::new(reader),
+        set.id,
+        remaining,
+        false,
+        repair::Context {
+            source: Some((source.nzb(), source.generation())),
+            metadata: metadata.clone().map(Arc::new),
+            ..repair::Context::default()
+        },
+        &cancel,
+    )
+    .await
+    .unwrap();
+    let [(patch, payload)] = &result.patches[..] else {
+        panic!("only the omitted part needs repair")
+    };
+    assert!(patch.source.message_id.is_none());
+    assert!(payload == &posted[offset..offset + size]);
+    let receipt = store.write(patch, payload, || false).unwrap();
+    assert_eq!(db.omitted_ranges(&source).await.unwrap(), []);
+    let refreshed = metadata.map(|mut meta| {
+        let mut covered = Vec::new();
+        assert!(repair::refresh_metadata(
+            &mut meta,
+            &result.sources,
+            &mut covered
+        ));
+        assert_eq!(covered, [true]);
+        blob::encode_meta(&meta).unwrap()
+    });
+    assert!(
+        db.publish_repair(
+            receipt,
+            &source,
+            std::slice::from_ref(patch),
+            refreshed.as_deref()
+        )
+        .await
+        .unwrap()
+    );
+    let ranges = db.omitted_ranges(&source).await.unwrap();
+    assert_eq!(ranges.len(), 1);
+    assert_eq!(ranges[0].range, patch.source.range);
+    assert_eq!(ranges[0].generation, source.generation());
+    if offset == 0 {
+        check_header_retry(
+            &pool,
+            nzb::parse(xml.as_bytes()).unwrap(),
+            ranges[0],
+            &other,
+            &copies,
+            padding.is_some(),
+        )
+        .await;
+    }
+    db.finish_par2(
+        job.claim(),
+        3,
+        "repaired",
+        i64::try_from(length).unwrap(),
+        i64::try_from(size).unwrap(),
+        infinidysk_db::now_ms(),
+        None,
+        0,
+    )
+    .await
+    .unwrap();
+    if !after_import {
+        assert!(queue.process_next().await);
+    }
+    let history = db.history_entry(id).await.unwrap().unwrap();
+    assert_eq!(
+        history.status,
+        JobStatus::Completed,
+        "{:?}",
+        history.fail_message
+    );
+    // Include the archive header in the posted offset. Start the seek
+    // far enough back to cross the repaired boundary inside the member.
+    let seek = if offset == 0 { size - 64 } else { offset - 1 };
+    if offset == 0 {
+        check_read(&db, Arc::clone(&pool), &bytes, seek).await;
+    }
+    drop((queue, pool, store));
+    db.close().await;
+
+    let db = Db::connect(&url).await.unwrap();
+    let pool = client(&server);
+    install(
+        &pool,
+        &db,
+        Store::open(&root.join("store"), 1_000_000).unwrap(),
+    );
+    check_read(&db, pool, &bytes, seek).await;
+    db.close().await;
+}
+
+async fn check_header_retry(
+    pool: &Arc<Client>,
+    mut nzb: nzb::Nzb,
+    key: infinidysk_core::repair::Omitted,
+    other: &[Article],
+    copies: &[Article],
+    archive: bool,
+) {
+    use infinidysk_queue::import::{self, Imported, Rules};
+
+    let attempt = async |nzb: &nzb::Nzb, generation| {
+        import::import(
+            pool,
+            nzb,
+            "input",
+            "tv",
+            &Rules::default(),
+            None,
+            Arc::default(),
+            None,
+            Some((key.nzb, generation)),
+            true,
+            &[key],
+        )
+        .await
+    };
+    let rejected = async |nzb: &nzb::Nzb, generation| {
+        assert!(matches!(attempt(nzb, generation).await,
+            Err(import::Error::Missing(reason)) if reason.ends_with("the NZB lacks segments of this file")));
+    };
+    if archive {
+        // The subject hides the archive. Another output cannot turn a failed
+        // archive repair into a dropped sidecar and a successful import.
+        nzb.files.extend(document(&[("other.mkv", other)]).files);
+    } else {
+        // Reordering the survivors requires a second read of the displaced suffix.
+        let segments = &mut nzb.files[0].segments;
+        segments[0] = segments[1].clone();
+        segments.swap(2, 4);
+        let segments_count = segments.len();
+        rejected(&nzb, key.generation + 1).await;
+        let Ok(Imported::Files { outputs, .. }) = attempt(&nzb, key.generation).await else {
+            panic!("the committed header and reordered survivors should verify");
+        };
+        let infinidysk_core::FileMeta::Nzb(file) = &outputs[0].meta else {
+            panic!("plain file")
+        };
+        assert!(file.segments.sizes_trusted);
+        assert_eq!(file.segments.items.len(), segments_count);
+        assert_eq!(file.segments.items[0].id, "");
+        assert!(
+            file.segments.items[1..]
+                .iter()
+                .enumerate()
+                .all(|(i, s)| s.id == format!("a-{}@loopback", i + 1))
+        );
+        // After a header copy, the next listed copy of a verified part holds
+        // the same bytes at the same place. Keep the verified IDs.
+        let reordered = nzb.files[0].segments.clone();
+        let copy = |i: usize, article: &Article| {
+            let mut segment = reordered[i].clone();
+            segment.id.clone_from(&article.message_id);
+            segment
+        };
+        nzb.files[0].segments = vec![
+            reordered[0].clone(),
+            copy(0, &copies[0]),
+            copy(0, &copies[1]),
+            reordered[4].clone(),
+            reordered[3].clone(),
+            reordered[2].clone(),
+        ];
+        let Ok(Imported::Files { outputs, .. }) = attempt(&nzb, key.generation).await else {
+            panic!("a copy at a verified place should not reject the file");
+        };
+        let infinidysk_core::FileMeta::Nzb(file) = &outputs[0].meta else {
+            panic!("plain file")
+        };
+        let ids: Vec<_> = file.segments.items.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "head@test",
+                "a-1@loopback",
+                "a-2@loopback",
+                "a-3@loopback",
+                "a-4@loopback"
+            ]
+        );
+        nzb.files[0].segments = reordered;
+        nzb.files.push(nzb.files[0].clone());
+        rejected(&nzb, key.generation).await;
+        nzb.files.pop();
+    }
+    // Same length and repaired prefix, but a foreign article beyond it.
+    nzb.files[0].segments[3].id.clone_from(&other[3].message_id);
+    rejected(&nzb, key.generation).await;
+}
+
+#[allow(clippy::unwrap_used)] // A failed read fails this test.
+async fn check_read(db: &infinidysk_db::Db, pool: Arc<Client>, bytes: &[u8], seek: usize) {
+    use infinidysk_vfs::{Delivery, Origin, Vfs};
+    use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
+
+    let vfs = Vfs::new(
+        db.clone(),
+        pool,
+        infinidysk_stream::Budget::new(4 << 20),
+        1 << 20,
+        "/mnt",
+    );
+    let node = vfs
+        .lookup("/content/tv/input/input.mkv")
+        .await
+        .unwrap()
+        .unwrap();
+    let mut handle = vfs
+        .open(
+            &node,
+            Origin {
+                delivery: Delivery::WebDav,
+                client: "test".into(),
+                player: None,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let mut read = Vec::new();
+    handle.read_to_end(&mut read).await.unwrap();
+    assert!(read == bytes);
+    handle
+        .seek(std::io::SeekFrom::Start(seek as u64))
+        .await
+        .unwrap();
+    handle.read_exact(&mut read[..20_002]).await.unwrap();
+    assert!(read[..20_002] == bytes[seek..seek + 20_002]);
+}
+
+#[tokio::test]
+async fn a_repeated_id_on_two_providers_can_supply_both_ranges_during_verification() {
+    let mut parts = post("a", "a.bin", &data(100_000), 20_000);
+    let small = post("b", "b.bin", &data(8192), 3000);
+    let listed = [0, 4, 1, 3, 4].map(|i| parts[i].clone());
+    let nzb = document(&[("one", &listed), ("two", &small)]);
+    let mut missing = parts.remove(2);
+    missing.message_id.clone_from(&parts[3].message_id);
+    let primary = LoopbackServer::start(parts.into_iter().chain(small))
+        .await
+        .unwrap();
+    let secondary = LoopbackServer::start([missing]).await.unwrap();
+    let reader = metadata();
+    let set = reader.sets()[0];
+    let result = infinidysk_queue::repair::execute(
+        &two_providers(&primary, &secondary),
+        Arc::new(nzb),
+        Arc::new(reader),
+        set,
+        limits(),
+        false,
+        infinidysk_queue::repair::Context::default(),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.verified_bytes, 108_192);
+    assert_eq!(result.patches.len(), 0);
+    assert!(secondary.body_commands() >= 2);
+}
+
+#[tokio::test]
+async fn surplus_entries_leave_only_separately_bounded_omissions() {
+    let a = post("a", "a.bin", &data(100_000), 10_000);
+    let b = post("b", "b.bin", &data(8192), 3000);
+    let server = LoopbackServer::start(a.iter().chain(&b).cloned())
+        .await
+        .unwrap();
+    let reader = metadata();
+    let set = reader.repair_set(reader.sets()[0]).unwrap();
+    for gaps in [&[][..], &[2, 6]] {
+        let mut listed = a
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !gaps.contains(i))
+            .map(|(_, part)| part.clone())
+            .collect::<Vec<_>>();
+        listed.insert(1, a[4].clone());
+        listed.push(a[9].clone());
+        let nzb = document(&[("one", &listed), ("two", &b)]);
+        let layouts = resolve(
+            &client(&server),
+            &nzb,
+            &set,
+            limits(),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let parts = layouts.iter().find(|l| l.file() == 0).unwrap().articles();
+        assert_eq!(parts.len(), a.len());
+        for (i, part) in parts.iter().enumerate() {
+            let start = i as u64 * 10_000;
+            assert_eq!(part.range, start..start + 10_000);
+            assert_eq!(
+                part.id.as_ref(),
+                (!gaps.contains(&i)).then_some(&a[i].message_id)
+            );
+            assert_eq!(part.damage, gaps.contains(&i).then_some(Damage::Omitted));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_repost_cannot_cover_conflicting_bytes_or_insufficient_parity() {
+    use infinidysk_queue::repair;
+    for conflict in [false, true] {
+        let mut bytes = data(100_000);
+        let mut a = post("a", "a.bin", &bytes, 20_000);
+        let b = post("b", "b.bin", &data(8192), 3000);
+        if conflict {
+            bytes[90_000] ^= 1;
+        }
+        // Both copies have valid yEnc checksums. Only one matches the source.
+        let extra = post("extra", "a.bin", &bytes, 20_000).pop().unwrap();
+        a.remove(2);
+        a.insert(1, extra);
+        let nzb = document(&[("one", &a), ("two", &b)]);
+        let server = LoopbackServer::start(a.into_iter().chain(b)).await.unwrap();
+        let reader = metadata();
+        let set = reader.sets()[0];
+        let error = repair::execute(
+            &client(&server),
+            Arc::new(nzb),
+            Arc::new(reader),
+            set,
+            limits(),
+            false,
+            repair::Context::default(),
+            &CancellationToken::new(),
+        )
+        .await
+        .err();
+        if conflict {
+            assert!(
+                matches!(
+                    error,
+                    Some(Error::Unavailable("copies of a posted part disagree"))
+                ),
+                "{error:?}"
+            );
+        } else {
+            // Six damaged slices, only three recovery rows.
+            assert!(
+                matches!(
+                    error,
+                    Some(Error::Content(infinidysk_par2::Error::InsufficientRecovery))
+                ),
+                "{error:?}"
+            );
+        }
     }
 }

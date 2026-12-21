@@ -13,8 +13,8 @@ use crate::downloads::{Demand, Downloads, Lane};
 use crate::io_runtime::{IoRuntime, IoRuntimeStats};
 use crate::missing::Missing;
 use crate::pool::{
-    Command, DisplacedHandle, Failure, FetchGuard, Guarded, Load, Ownership, Pool, ProviderSlots,
-    Tag, join_all,
+    CachePolicy, Command, DisplacedHandle, Failure, FetchGuard, Guarded, Load, Ownership, Pool,
+    ProviderSlots, Tag, join_all,
 };
 use crate::stall::StallGuard;
 use crate::stats::{self, ProviderStats, Rescue, Stats, Workload};
@@ -29,7 +29,7 @@ pub use diagnostic::{
     OpenPlan, Opening, QUIT_MAX_BYTES, Refused, Reserve, SETUP_ATTEMPT_MAX_BYTES, Sibling,
 };
 
-/// Sees every body a request returns, with the message-id, who asked, and whether the
+/// Sees bodies eligible for caching, with the message-id, who asked, and whether the
 /// caller had already left (the reply was drained to keep the connection in sync).
 pub type BodySink = Box<dyn Fn(&str, Workload, &Body, bool) + Send + Sync>;
 
@@ -1030,6 +1030,17 @@ impl Client {
             .await
     }
 
+    /// Fetch a one-time import probe. Leave the file retryable if a quota kept
+    /// a possible copy unchecked, even when a different backbone returned 430.
+    pub async fn migration_body(&self, message_id: &str) -> Result<Body, Error> {
+        let tag = Tag {
+            workload: Workload::Queue,
+            migration: true,
+            ..Tag::UNTRACKED
+        };
+        self.body_tagged(message_id, tag).await
+    }
+
     /// [`body`](Self::body), sending decoded bytes to `progress` as they arrive once it is
     /// wanted. With `expect` (where the caller's layout puts the article), a provider
     /// serving a copy posted elsewhere counts as corrupt and the next provider is tried.
@@ -1051,6 +1062,29 @@ impl Client {
             ..Tag::UNTRACKED
         };
         self.body_tagged(message_id, tag).await
+    }
+
+    /// Scan queue articles without filling the playback cache. The initial read
+    /// includes committed repairs. A subsequent placement probe (`expect` set)
+    /// asks providers alone, since the local copy's range is already known.
+    pub async fn scan_body(
+        &self,
+        message_id: &str,
+        probe: &Probe,
+        expect: Option<Expect>,
+    ) -> Result<Body, Error> {
+        let tag = Tag {
+            workload: Workload::Queue,
+            probe: Some(probe.clone()),
+            expect,
+            cache: CachePolicy::SkipBody,
+            ..Tag::UNTRACKED
+        };
+        if expect.is_some() {
+            self.provider_body_tagged(message_id, tag).await
+        } else {
+            self.body_tagged(message_id, tag).await
+        }
     }
 
     /// Provider-only BODY after a caller has checked repairs, or for diagnostics.
@@ -1083,7 +1117,22 @@ impl Client {
         probe: Option<&Probe>,
         run: Option<&Arc<RunBudget>>,
     ) -> Result<Body, Error> {
+        self.provider_body_placed_within(message_id, workload, probe, run, None)
+            .await
+    }
+
+    /// Keep the transfer budget across providers when a repaired layout requires
+    /// a particular copy of a message ID.
+    pub async fn provider_body_placed_within(
+        &self,
+        message_id: &str,
+        workload: Workload,
+        probe: Option<&Probe>,
+        run: Option<&Arc<RunBudget>>,
+        expect: Option<Expect>,
+    ) -> Result<Body, Error> {
         let tag = Tag {
+            expect,
             workload,
             probe: probe.cloned(),
             run: run.cloned(),
@@ -1143,7 +1192,7 @@ impl Client {
             workload,
             probe: probe.cloned(),
             expect,
-            remember: false,
+            cache: CachePolicy::SkipMiss,
             ..Tag::UNTRACKED
         };
         self.body_tagged(message_id, tag).await
@@ -1243,7 +1292,7 @@ impl Client {
             }),
             // A drained duplicate never passes the reader's exact-size check.
             sink: None,
-            remember: false,
+            cache: CachePolicy::SkipMiss,
             ..Tag::UNTRACKED
         };
         let admitted = Load::acquire(&self.admitted);
@@ -1272,7 +1321,39 @@ impl Client {
     }
 
     async fn body_tagged(&self, message_id: &str, tag: Tag) -> Result<Body, Error> {
-        let local = match self.repaired(message_id, tag.expect).await {
+        // During import the layout is still a guess. A valid repair at
+        // another range is placement evidence if no provider can match it.
+        let requested = tag.expect.filter(|_| tag.workload != Workload::Queue);
+        let local = match self.repaired(message_id, requested).await {
+            Ok(Some(body)) if tag.expect.is_some_and(|e| !e.admits_body(&body)) => {
+                let mut local = Placement {
+                    offset: body.offset,
+                    len: body.announced,
+                    decoded: Some(body.data.len() as u64),
+                    file_size: body.file_size,
+                    part: body.part,
+                    total: body.total,
+                    provider: 0,
+                    providers: 0,
+                    agree: true,
+                };
+                return self.provider_body_tagged(message_id, tag).await.map_err(
+                    |error| match error {
+                        Error::Placement(mut p) => {
+                            // The framer rejects a wrong offset before decoding.
+                            // In that case only the posted headers can be compared.
+                            if p.decoded.is_none() {
+                                local.decoded = None;
+                            }
+                            p.agree &= same_place(&p, &local);
+                            Error::Placement(p)
+                        }
+                        Error::NotFound => Error::Placement(Box::new(local)),
+                        e if e.is_bad_copy() => Error::Placement(Box::new(local)),
+                        e => e,
+                    },
+                );
+            }
             Ok(Some(body)) => return Ok(body),
             Ok(None) => None,
             Err(error) => Some(error),
@@ -1289,11 +1370,14 @@ impl Client {
 
     async fn provider_body_tagged(&self, message_id: &str, tag: Tag) -> Result<Body, Error> {
         let workload = tag.workload;
+        let cache = tag.cache;
         let body = self
             .request(Command::Body, message_id, tag)
             .await?
             .ok_or(Error::Protocol)?;
-        if let Some(sink) = self.sink.get() {
+        if cache != CachePolicy::SkipBody
+            && let Some(sink) = self.sink.get()
+        {
             sink(message_id, workload, &body, false);
         }
         Ok(body)
@@ -1547,6 +1631,11 @@ impl Client {
             }
             (last, _) => last,
         };
+        // A sibling may have answered after we skipped its exhausted peer.
+        let pending_quota = state
+            .migration_quotas
+            .iter()
+            .any(|backbone| backbone.is_none_or(|name| !state.missed.contains(&name)));
         // ponytail: a request that never reached a provider (all skipped) is not
         // counted; give the client its own counter if quota cut-offs need showing.
         let (error, failed_stats) = match last_error {
@@ -1554,10 +1643,13 @@ impl Client {
             Some((error, stats)) if error.is_bad_copy() && (state.skipped || state.failed) => {
                 (Error::Unavailable, Some(Arc::clone(stats)))
             }
+            Some((error, _)) if error.is_bad_copy() && pending_quota => {
+                (Error::QuotaExhausted, None)
+            }
             Some((error, stats)) => (error, Some(Arc::clone(stats))),
             None if retired => (Error::Closed, None),
             None if state.skipped => (Error::Unavailable, None),
-            None if state.quota_skipped && state.first_miss.is_none() => {
+            None if pending_quota || (state.quota_skipped && state.first_miss.is_none()) => {
                 (Error::QuotaExhausted, None)
             }
             None => (Error::NotFound, None),
@@ -1625,10 +1717,9 @@ impl Client {
                 .get_or_insert((entry.id, trace::Outcome::NotFound));
             return EntryStep::Continue;
         }
-        // Never forced: a used-up quota is the user's limit, not a fault, so
-        // skipping it does not keep a miss or a corrupt copy inconclusive.
+        // Never force a request past the user's quota.
         if entry.provider.pool.exhausted() {
-            state.quota_skipped = true;
+            state.skip_quota(req.base, backbone);
             return EntryStep::Continue;
         }
         // Never forced either: its pause, not the circuit breaker, paces logins.
@@ -1643,7 +1734,7 @@ impl Client {
         let tag = Tag {
             provider: entry.id,
             stats: Some(Arc::clone(&entry.stats)),
-            sink: Some(Arc::clone(&self.sink)),
+            sink: (req.base.cache != CachePolicy::SkipBody).then(|| Arc::clone(&self.sink)),
             ..req.base.clone()
         };
         let has_peer = req.track_stall
@@ -1698,7 +1789,7 @@ impl Client {
             }
             Guarded::Deferred => return EntryStep::Deferred,
             Guarded::Exhausted => {
-                state.quota_skipped = true;
+                state.skip_quota(req.base, backbone);
                 return EntryStep::Continue;
             }
             // The caller's limit, not the provider's: any attempt drops unrecorded.
@@ -1784,7 +1875,7 @@ impl Client {
         state.failed |= matches!(outcome, Outcome::Failure | Outcome::Fatal);
         if matches!(outcome, Outcome::Miss) {
             state.missed.extend(backbone);
-            if error.is_none() && req.base.remember {
+            if error.is_none() && req.base.cache != CachePolicy::SkipMiss {
                 self.missing.insert(group, req.message_id);
             }
         }
@@ -1833,6 +1924,9 @@ struct CascadeState<'a> {
     last_error: Option<(Error, &'a Arc<Stats>)>,
     skipped: bool,
     quota_skipped: bool,
+    /// Only migration probes need to distinguish unchecked backbones from
+    /// those covered by a sibling. A provider without a backbone stands alone.
+    migration_quotas: Vec<Option<&'a str>>,
     /// Some attempt ended in a provider failure rather than an answer.
     failed: bool,
     /// The first provider that missed or failed, for rescue counts.
@@ -1841,6 +1935,15 @@ struct CascadeState<'a> {
     missed: Vec<&'a str>,
     /// Copies posted somewhere other than the caller expects, merged across providers.
     placed: Option<(Box<Placement>, &'a Arc<Stats>)>,
+}
+
+impl<'a> CascadeState<'a> {
+    fn skip_quota(&mut self, tag: &Tag, backbone: Option<&'a str>) {
+        self.quota_skipped = true;
+        if tag.migration {
+            self.migration_quotas.push(backbone);
+        }
+    }
 }
 
 struct CascadeOutcome {
