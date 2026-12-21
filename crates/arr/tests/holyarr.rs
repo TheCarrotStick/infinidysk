@@ -839,3 +839,60 @@ fn import_media_covers_nothing_beyond_an_episodes_import_with_slots() {
     .unwrap();
     assert_eq!(import_media(&import), None);
 }
+
+/// HolyArrs writes `null` for a plan or result an import never produced — a failed
+/// import has none. `#[serde(default)]` covers only an absent field, so the null has
+/// to read as empty rather than fail the record.
+#[test]
+fn a_null_plan_or_result_reads_as_empty() {
+    let bare: Import =
+        serde_json::from_str(r#"{"ID":7,"State":"failed","Plan":null,"Result":null}"#).unwrap();
+    assert!(bare.plan.is_empty(), "a null plan reads as empty");
+    assert!(bare.result.is_empty(), "a null result reads as empty");
+
+    let planned: Import = serde_json::from_str(
+        r#"{"ID":8,"State":"done",
+            "Plan":[{"source_file":"/from/a.mkv","target_path":"/to/a.mkv","method":"move","target_slot_ids":null}],
+            "Result":[{"source_file":"/from/a.mkv","outcome":"placed"}]}"#,
+    )
+    .unwrap();
+    assert_eq!(planned.plan.len(), 1, "a present plan still decodes");
+    assert_eq!(planned.plan[0].method, "move");
+    assert!(
+        planned.plan[0].target_slot_ids.is_empty(),
+        "a null slot list reads as empty"
+    );
+    assert_eq!(planned.result.len(), 1);
+}
+
+/// The same null one level up: the endpoint's page keeps every import beside it, where
+/// one null record previously failed the whole read.
+#[tokio::test]
+async fn an_import_with_a_null_plan_does_not_discard_the_page() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let handler = move |_req: Request| async move {
+        Json(json!({ "imports": [
+            { "ID": 2, "State": "failed", "Plan": null, "Result": null },
+            { "ID": 1, "State": "done", "Plan": [], "Result": [] },
+        ]}))
+        .into_response()
+    };
+    let app = axum::Router::new().fallback(handler);
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    let arr = Arr {
+        id: uuid::Uuid::nil(),
+        name: "holyarr".to_owned(),
+        profile: Profile::HolyArr,
+        url,
+        api_key: "k".to_owned(),
+    };
+    let http = reqwest::Client::new();
+    let read = imports(&http, &arr, 500).await.unwrap();
+    assert_eq!(read.len(), 2, "a null plan must not discard the page");
+    let failed = read
+        .iter()
+        .find(|i| i.id == 2)
+        .expect("the null-plan import is in the read");
+    assert!(failed.plan.is_empty());
+}

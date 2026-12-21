@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use hmac::{Hmac, KeyInit, Mac};
 use reqwest::Client;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use sha2::Sha256;
 
@@ -115,6 +115,17 @@ pub struct Named {
     pub name: String,
 }
 
+/// HolyArrs writes `null` for a list an import never produced: a failed import has no
+/// plan. `#[serde(default)]` covers only an absent field, so a present `null` would fail
+/// the whole page and discard every import beside it. Read it as empty.
+fn null_is_empty<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 /// One import as HolyArrs records it. Top-level keys are the untagged Go field names
 /// (`PascalCase`, with `ID` and `DownloadID` irregular); plan and result entries carry
 /// their `snake_case` tags.
@@ -131,9 +142,9 @@ pub struct Import {
     /// `pending`, `placing`, `done`, `partly_done`, `failed`, `rejected`.
     #[serde(rename = "State", default)]
     pub state: String,
-    #[serde(rename = "Plan", default)]
+    #[serde(rename = "Plan", default, deserialize_with = "null_is_empty")]
     pub plan: Vec<PlanStep>,
-    #[serde(rename = "Result", default)]
+    #[serde(rename = "Result", default, deserialize_with = "null_is_empty")]
     pub result: Vec<PlaceResult>,
 }
 
@@ -151,7 +162,7 @@ pub struct PlanStep {
     pub replaces_file_id: Option<i64>,
     /// The slots the step filled in the import's plan (live JSON:
     /// `"target_slot_ids": [31304]`).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_is_empty")]
     pub target_slot_ids: Vec<i64>,
 }
 
