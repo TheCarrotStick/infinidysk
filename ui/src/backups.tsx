@@ -1,4 +1,4 @@
-import { type ReactNode, useEffect, useRef, useState } from "react";
+import { type ReactNode, useEffect, useId, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { TFunction } from "i18next";
 import { Trans, useTranslation } from "react-i18next";
@@ -26,6 +26,7 @@ import {
   Failure,
   Field,
   Locked,
+  NumberInput,
   Panel,
   RowActions,
   SettingsPanel,
@@ -388,17 +389,15 @@ export function BackupsPanel({
               }
               hint={t("backups.storage.keep_hint")}
             >
-              <Input
+              <NumberInput
                 id="backup-keep"
-                type="number"
                 min={1}
                 max={100}
-                required
                 disabled={locked("maintenance.backup.keep")}
                 value={value.keep}
-                onChange={(e) => setBackup({ keep: Number(e.target.value) })}
+                onChange={(keep) => setBackup({ keep })}
               />
-              {v && v.database_bytes > 0 && (
+              {v && v.database_bytes > 0 && !Number.isNaN(value.keep) && (
                 <p className={free != null && need > free ? "text-warning-text text-xs" : "text-muted-foreground text-xs"}>
                   {free != null
                     ? t("backups.storage.need_free", { each: bytes(v.database_bytes), total: bytes(need), free: bytes(free) })
@@ -725,6 +724,7 @@ function useUpload(busy: boolean, onUploaded: () => void) {
   const { t } = useTranslation();
   const input = useRef<HTMLInputElement>(null);
   const [file, setFile] = useState<File | null>(null);
+  const progressId = useId();
   const [sent, setSent] = useState<number | null>(null);
   /** Why the upload failed: the text the server or a proxy wrote, or `unreachable` when no answer came. */
   const [error, setError] = useState<{ text: string } | "unreachable" | null>(null);
@@ -788,12 +788,12 @@ function useUpload(busy: boolean, onUploaded: () => void) {
       {file && sent != null && (
         <div className="space-y-1">
           <div className="text-muted-foreground flex justify-between gap-2 text-xs tabular-nums">
-            <span className="min-w-0 truncate">{t("backups.upload.progress", { name: file.name })}</span>
+            <span id={progressId} className="min-w-0 truncate">{t("backups.upload.progress", { name: file.name })}</span>
             <span className="shrink-0">
               {bytes(sent)} / {bytes(file.size)}
             </span>
           </div>
-          <div className="bg-muted h-1.5 overflow-hidden rounded-full" role="progressbar" aria-valuenow={Math.round(percent)}>
+          <div className="bg-muted h-1.5 overflow-hidden rounded-full" role="progressbar" aria-labelledby={progressId} aria-valuenow={Math.round(percent)}>
             <div className="bg-primary h-full transition-[width]" style={{ width: `${percent}%` }} />
           </div>
         </div>

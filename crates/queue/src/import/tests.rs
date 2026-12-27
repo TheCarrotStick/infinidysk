@@ -202,15 +202,36 @@ async fn plan_cached(
     Nzb,
     Vec<Output>,
 ) {
+    let posted = files
+        .iter()
+        .enumerate()
+        .map(|(i, (name, data))| {
+            let articles = infinidysk_testkit::post(&format!("v{i}"), name, data, article);
+            (name.clone(), articles)
+        })
+        .collect();
+    plan_articles(posted, article, cache).await
+}
+
+/// [`plan_cached`] for files already split into articles.
+async fn plan_articles(
+    files: Vec<(String, Vec<infinidysk_testkit::Article>)>,
+    article: usize,
+    cache: Option<Arc<Mutex<Vec<Bytes>>>>,
+) -> (
+    infinidysk_testkit::LoopbackServer,
+    Arc<Job>,
+    Nzb,
+    Vec<Output>,
+) {
     use infinidysk_nntp::{Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode};
-    use infinidysk_testkit::{LoopbackServer, post};
+    use infinidysk_testkit::LoopbackServer;
 
     let mut articles = Vec::new();
     let mut nzb = Nzb::default();
-    for (i, (name, data)) in files.iter().enumerate() {
-        let posted = post(&format!("v{i}"), name, data, article);
+    for (name, posted) in files {
         nzb.files.push(nzb::File {
-            subject: name.clone(),
+            subject: name,
             date: None,
             segments: posted
                 .iter()
@@ -261,9 +282,16 @@ async fn plan_cached(
         None,
         false,
     );
-    let (outputs, _) = plan(&job, &nzb, 0, Instant::now(), &mut Timings::default(), &[])
-        .await
-        .unwrap();
+    let (outputs, _) = plan(
+        &job,
+        &nzb,
+        0,
+        Instant::now(),
+        &mut Timings::default(),
+        &Committed::default(),
+    )
+    .await
+    .unwrap();
     (server, job, nzb, outputs)
 }
 
@@ -485,9 +513,16 @@ async fn blocked_file_sharing_a_first_article_preserves_the_wanted_body() {
     let mut blocked = nzb.files[0].clone();
     blocked.subject = "a.nfo".into();
     nzb.files.push(blocked);
-    let (outputs, _) = plan(&job, &nzb, 0, Instant::now(), &mut Timings::default(), &[])
-        .await
-        .unwrap();
+    let (outputs, _) = plan(
+        &job,
+        &nzb,
+        0,
+        Instant::now(),
+        &mut Timings::default(),
+        &Committed::default(),
+    )
+    .await
+    .unwrap();
     let [output] = &outputs[..] else {
         panic!("only the wanted file is imported")
     };
@@ -901,6 +936,48 @@ async fn import_stat_uses_providers_during_a_repair_storage_outage() {
     ));
 }
 
+/// A stored repair that is lost or corrupt says nothing about the providers, and trying
+/// again cannot bring it back: the import carries on as if it had never been stored.
+#[tokio::test]
+async fn a_damaged_repair_leaves_the_answer_to_the_providers() {
+    use infinidysk_nntp::Error as E;
+    use infinidysk_testkit::{LoopbackServer, post};
+
+    let server = LoopbackServer::start(post("present", "f.bin", &[1; 1000], 1000))
+        .await
+        .unwrap();
+    let client = check_client(&server, 4);
+    client.set_repairs(Box::new(|_| {
+        Some(Box::pin(async { Err(E::DamagedRepair(0)) }))
+    }));
+    let mut job = check_job(&client);
+    check_articles(&job, vec![sample_output("present", 1)], 100)
+        .await
+        .unwrap();
+    assert!(matches!(
+        check_articles(&job, vec![sample_output("missing", 1)], 100).await,
+        Err(Error::Missing(_))
+    ));
+    // Bytes this import already read from a provider stay usable.
+    job.bodies().entries.insert(
+        "held@loopback".into(),
+        Held::whole(0, Bytes::from_static(b"held")),
+    );
+    assert_eq!(job.body("held@loopback", None).await.unwrap(), "held");
+
+    let nzb = BlobId::new();
+    Arc::get_mut(&mut job).unwrap().source = Some((nzb, 0));
+    let omitted = Omitted {
+        nzb,
+        generation: 0,
+        set: [7; 16],
+        file: [1; 16],
+        range: ByteRange { start: 0, end: 3 },
+        file_length: 200,
+    };
+    assert!(matches!(job.omitted(&omitted).await, Err(E::NotFound)));
+}
+
 #[tokio::test]
 async fn repair_errors_keep_the_first_sample_error_and_the_retry_policy() {
     use infinidysk_nntp::Error as E;
@@ -920,7 +997,7 @@ async fn repair_errors_keep_the_first_sample_error_and_the_retry_policy() {
                     return Err(E::QuotaExhausted);
                 }
                 let _permit = wait.acquire().await.unwrap();
-                Err(E::DamagedRepair(0))
+                Err(E::Repair("stored article cannot be read"))
             }))
         }
     }));
@@ -933,7 +1010,7 @@ async fn repair_errors_keep_the_first_sample_error_and_the_retry_policy() {
         tokio::time::timeout(Duration::from_secs(5), check)
             .await
             .unwrap(),
-        Err(Error::Retry(E::DamagedRepair(0)))
+        Err(Error::Retry(E::Repair(_)))
     ));
     assert_eq!(job.progress.answered(), 1 + STAT_ATTEMPTS as u64);
     assert_eq!(server.stat_commands(), 0);
@@ -1073,6 +1150,106 @@ async fn names_obfuscated_videos_after_their_folder_or_release() {
     .await;
     assert_eq!(capped.len(), 1);
     assert_eq!(capped[0].path, ["Release.en.srt"]);
+}
+
+#[tokio::test]
+async fn keeps_different_episode_tags_in_one_folder() {
+    let cases: [(&[&str], &[&str]); 9] = [
+        // A pack keeps its tags; its untagged video is still renamed, with its sidecar.
+        (
+            &[
+                "S01E01.mkv",
+                "s01e02.mkv",
+                "s01e02.en.srt",
+                "a1b2c3.mkv",
+                "a1b2c3.s01e03.srt",
+            ],
+            &[
+                "S01E01.mkv",
+                "s01e02.mkv",
+                "s01e02.en.srt",
+                "Release.mkv",
+                "Release.s01e03.srt",
+            ],
+        ),
+        // A readable name counts as the other episode.
+        (
+            &["Some.Show.S01E01.mkv", "S01E02.mkv", "S01E02.srt"],
+            &["Some.Show.S01E01.mkv", "S01E02.mkv", "S01E02.srt"],
+        ),
+        (
+            &["Pack Folder/1x01.mkv", "Pack Folder/1x02.mkv"],
+            &["Pack Folder/1x01.mkv", "Pack Folder/1x02.mkv"],
+        ),
+        // Folders that differ only in case are published as one.
+        (
+            &["Pack Folder/S01E01.mkv", "pack folder/S01 - E02v10.mkv"],
+            &["Pack Folder/S01E01.mkv", "pack folder/S01 - E02v10.mkv"],
+        ),
+        // Another video's shorter stem does not claim a kept file.
+        (
+            &[
+                "S01.mkv",
+                "S01.E01.mkv",
+                "S01.e01.en.srt",
+                "S01.E02.mkv",
+                "S01.E02.en.srt",
+            ],
+            &[
+                "Release.mkv",
+                "S01.E01.mkv",
+                "S01.e01.en.srt",
+                "S01.E02.mkv",
+                "S01.E02.en.srt",
+            ],
+        ),
+        // Nor a readable one.
+        (
+            &[
+                "S01.mkv",
+                "S01.E01.Some.Title.mkv",
+                "S01.E02.Some.Other.Title.mkv",
+                "S01.E02.Some.Other.Title.en.srt",
+            ],
+            &[
+                "Release.mkv",
+                "S01.E01.Some.Title.mkv",
+                "S01.E02.Some.Other.Title.mkv",
+                "S01.E02.Some.Other.Title.en.srt",
+            ],
+        ),
+        // One episode takes the release name, also when it was posted twice.
+        (
+            &["S01E01.mkv", "S01E01.en.srt", "S1E1.mp4"],
+            &["Release.mkv", "Release.en.srt", "Release.mp4"],
+        ),
+        // Each folder is judged on its own.
+        (
+            &["Folder One/S01E01.mkv", "Folder Two/S01E02.mkv"],
+            &["Folder One/Folder One.mkv", "Folder Two/Folder Two.mkv"],
+        ),
+        // Tags inside random characters say nothing.
+        (
+            &["k3s01e01x9.mkv", "k3s01e02x9.mkv"],
+            &["Release.mkv", "Release (2).mkv"],
+        ),
+    ];
+    for (posted, expected) in cases {
+        let outputs = posted
+            .iter()
+            .map(|path| Output {
+                path: path.split('/').map(str::to_owned).collect(),
+                meta: FileMeta::Multipart(MultipartFile {
+                    parts: Vec::new(),
+                    crypt: None,
+                }),
+                origin: POSTED,
+            })
+            .collect();
+        let named = name(outputs, "Release", usize::MAX).await;
+        let paths: Vec<String> = named.iter().map(|o| o.path.join("/")).collect();
+        assert_eq!(paths, expected, "{posted:?}");
+    }
 }
 
 #[test]
@@ -1288,10 +1465,138 @@ async fn an_omitted_range_needs_one_posting_for_its_protected_file() {
         0,
         Instant::now(),
         &mut Timings::default(),
-        &[key],
+        &Committed {
+            omitted: vec![key],
+            ..Committed::default()
+        },
     )
     .await;
     assert!(
         matches!(result, Err(Error::Missing(reason)) if reason.ends_with("the NZB lacks segments of this file"))
     );
+}
+
+/// One PAR2 set describing `files` by name and length, all opening with `data`'s 16 KiB.
+fn descriptions(data: &[u8], files: &[(&str, u64)]) -> Vec<u8> {
+    use md5::{Digest as _, Md5};
+
+    let hash_16k = infinidysk_par2::hash_16k(data);
+    let mut index = Vec::new();
+    for (name, length) in files {
+        let mut name = name.as_bytes().to_vec();
+        let id = Md5::digest([&hash_16k[..], &length.to_le_bytes(), &name].concat());
+        name.resize(name.len().next_multiple_of(4), 0);
+        let rest = [
+            &[7; 16][..],
+            b"PAR 2.0\0FileDesc",
+            &id,
+            &Md5::digest(&name),
+            &hash_16k,
+            &length.to_le_bytes(),
+            &name,
+        ]
+        .concat();
+        index.extend_from_slice(b"PAR2\0PKT");
+        index.extend_from_slice(&(32 + rest.len() as u64).to_le_bytes());
+        index.extend_from_slice(&Md5::digest(&rest));
+        index.extend_from_slice(&rest);
+    }
+    index
+}
+
+/// Below 16 KiB the PAR2 prefix hash covers the whole source, so it proves an article without
+/// `size=` complete even when its `total=` claims more parts.
+#[tokio::test]
+async fn a_short_sizeless_article_with_a_higher_part_count_takes_its_par2_name() {
+    let data: Vec<u8> = (0..8192u32).map(|i| (i % 251) as u8).collect();
+    let mut posted = infinidysk_testkit::post("v", "clip.mkv", &data, data.len());
+    assert_eq!(posted.len(), 1);
+    let head = b"=ybegin part=1 total=2 line=128 name=clip.mkv\r\n";
+    let wire = &mut posted[0].wire;
+    let end = wire.iter().position(|&b| b == b'\n').unwrap();
+    wire.splice(..=end, head.iter().copied());
+    let index = descriptions(&data, &[("first.mkv", data.len() as u64)]);
+    let index = infinidysk_testkit::post("p", "set.par2", &index, data.len());
+    let (_server, _job, _nzb, outputs) = plan_articles(
+        vec![("clip.mkv".into(), posted), ("set.par2".into(), index)],
+        data.len(),
+        None,
+    )
+    .await;
+    let [output] = &outputs[..] else {
+        panic!("one file is posted")
+    };
+    assert_eq!(output.path, ["first.mkv"]);
+}
+
+/// Two articles of different widths post `total=3` and no `size=`. The first one's width does
+/// not bound the file: the decoded bytes end exactly at the PAR2 length, so nothing is lost.
+#[tokio::test]
+async fn uneven_sizeless_articles_with_a_higher_part_count_are_measured_against_par2() {
+    let data: Vec<u8> = (0..60_000u32).map(|i| (i % 251) as u8).collect();
+    let mut posted = [(1, 0..20_000), (3, 20_000..60_000)].map(|(part, range)| {
+        let id = format!("u{part}@test");
+        infinidysk_testkit::placed(&id, part, 3, data.len(), range.start, &data[range])
+    });
+    for article in &mut posted {
+        let field = format!(" size={}", data.len());
+        let at = article
+            .wire
+            .windows(field.len())
+            .position(|w| w == field.as_bytes())
+            .unwrap();
+        article.wire.drain(at..at + field.len());
+    }
+    let index = descriptions(&data, &[("first.mkv", data.len() as u64)]);
+    let index = infinidysk_testkit::post("p", "set.par2", &index, 31_000);
+    let (_server, _job, _nzb, outputs) = plan_articles(
+        vec![
+            ("clip.mkv".into(), posted.to_vec()),
+            ("set.par2".into(), index),
+        ],
+        31_000,
+        None,
+    )
+    .await;
+    let [output] = &outputs[..] else {
+        panic!("one file is posted")
+    };
+    assert_eq!(output.path, ["first.mkv"]);
+}
+
+/// Nothing in the articles says how long the file is, so a listing that lost its last one looks
+/// whole. PAR2 describes a source with this opening, and its length shows the loss, also when
+/// the opening spans several articles.
+#[tokio::test]
+async fn a_par2_length_shows_that_a_sizeless_listing_lost_its_tail() {
+    let data: Vec<u8> = (0..20_480u32).map(|i| (i % 251) as u8).collect();
+    for (width, count) in [(17_000, 2), (4096, 5)] {
+        let mut posted = infinidysk_testkit::post("v", "clip.mkv", &data, width);
+        assert_eq!(posted.len(), count);
+        for article in &mut posted {
+            for field in [format!(" total={count}"), " size=20480".to_owned()] {
+                let field = field.as_bytes();
+                let at = article.wire.windows(field.len()).position(|w| w == field);
+                let at = at.unwrap();
+                article.wire.drain(at..at + field.len());
+            }
+        }
+        let index = descriptions(&data, &[("first.mkv", data.len() as u64)]);
+        let index = infinidysk_testkit::post("p", "set.par2", &index, width);
+        let files = vec![("clip.mkv".into(), posted), ("set.par2".into(), index)];
+        let (_server, job, mut nzb, outputs) = plan_articles(files, width, None).await;
+        assert_eq!(outputs.len(), 1);
+
+        nzb.files[0].segments.pop();
+        let planned = plan(
+            &job,
+            &nzb,
+            0,
+            Instant::now(),
+            &mut Timings::default(),
+            &Committed::default(),
+        )
+        .await;
+        assert!(matches!(planned, Err(Error::Missing(_))));
+    }
 }

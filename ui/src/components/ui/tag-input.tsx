@@ -7,11 +7,14 @@ function TagInput({
   id,
   value,
   disabled,
+  remove,
   onChange,
 }: {
   id: string
   value: string[]
   disabled: boolean
+  /** The label of the button that removes a tag: "Remove category tv". */
+  remove: (tag: string) => string
   onChange: (value: string[]) => void
 }) {
   const [text, setText] = React.useState("")
@@ -23,7 +26,7 @@ function TagInput({
     <div
       data-slot="tag-input"
       className={cn(
-        "flex min-h-8 w-full flex-wrap items-center gap-1.5 rounded-lg border border-input px-1.5 py-1 transition-colors focus-within:border-ring focus-within:ring-3 focus-within:ring-ring/50 dark:bg-input/30",
+        "flex min-h-8 w-full flex-wrap items-center gap-1.5 rounded-lg border border-muted-foreground/80 px-1.5 py-1 transition-colors focus-within:border-ring focus-within:ring-3 focus-within:ring-ring/50 dark:bg-input/30",
         disabled && "pointer-events-none cursor-not-allowed opacity-50"
       )}
     >
@@ -32,7 +35,8 @@ function TagInput({
           {tag}
           <button
             type="button"
-            aria-label={`Remove ${tag}`}
+            aria-label={remove(tag)}
+            disabled={disabled}
             className="-my-1 grid size-6 place-items-center rounded-full text-muted-foreground hover:text-foreground"
             onClick={() => onChange(value.filter((t) => t !== tag))}
           >

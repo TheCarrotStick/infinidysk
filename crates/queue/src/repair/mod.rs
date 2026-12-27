@@ -494,6 +494,7 @@ async fn read_recovery(
 
 use std::collections::HashSet;
 use std::ops::Range;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use futures_util::{StreamExt as _, stream};
@@ -528,19 +529,132 @@ pub struct Context {
     pub run: Option<Arc<infinidysk_nntp::RunBudget>>,
 }
 
-/// Completed provider read requests and definitive misses, including cached misses and repeated reads.
+/// A step of one [`execute`] call, reported when it starts. A call skips the steps it
+/// does not need and never repeats one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    /// Matching posted files to the set's sources. A set verified here has no later step.
+    Sources,
+    /// Checking the slices that source matching did not prove.
+    Slices,
+    /// Selecting recovery rows for the missing slices.
+    Recovery,
+    /// Rebuilding the missing slices; the selected rows are enough.
+    Reconstruction,
+    /// Hashing every complete file, with rebuilt slices in place.
+    Verification,
+}
+
+/// How far one entered [`Phase`] got. It covers the current recovery set only.
+#[derive(Debug)]
+pub struct PhaseProgress {
+    phase: Phase,
+    total: usize,
+    /// Telemetry only; no other state depends on it.
+    completed: AtomicUsize,
+    affected_slices: Option<usize>,
+    /// Telemetry only, with the executor as its one writer.
+    remaining_source_bytes: Option<AtomicU64>,
+}
+
+impl PhaseProgress {
+    pub const fn phase(&self) -> Phase {
+        self.phase
+    }
+
+    /// Units of this phase, fixed when it starts. Zero when there is nothing to count.
+    pub const fn total(&self) -> usize {
+        self.total
+    }
+
+    /// `Sources`: NZB files examined, whether or not they match a protected source.
+    /// `Slices`: slices checked, including those source matching proved.
+    /// `Recovery`: independent rows accepted. `Reconstruction`: intact slices the solver
+    /// took. `Verification`: protected files whose complete hash matched.
+    pub fn completed(&self) -> usize {
+        self.completed.load(Ordering::Relaxed)
+    }
+
+    /// Slices to rebuild, corrupt ones included. `None` until every slice was checked.
+    pub const fn affected_slices(&self) -> Option<usize> {
+        self.affected_slices
+    }
+
+    /// Estimated decoded source bytes this and the later passes still process. An article
+    /// counts in full, once per pass that uses it. Read-ahead, retries, parity and wire
+    /// bytes do not count. `None` until the selected recovery rows are enough.
+    pub fn estimated_remaining_source_bytes(&self) -> Option<u64> {
+        self.remaining_source_bytes
+            .as_ref()
+            .map(|bytes| bytes.load(Ordering::Relaxed))
+    }
+
+    /// Takes one used article off the estimate.
+    fn used(&self, bytes: usize) {
+        if let Some(remaining) = &self.remaining_source_bytes {
+            let left = remaining.load(Ordering::Relaxed);
+            remaining.store(left.saturating_sub(bytes as u64), Ordering::Relaxed);
+        }
+    }
+}
+
+/// Publishes the finished units of an observed phase.
+fn complete(step: Option<&PhaseProgress>, completed: usize) {
+    if let Some(step) = step {
+        step.completed.store(completed, Ordering::Relaxed);
+    }
+}
+
+/// Live progress of the calls that share one [`Context`].
 #[derive(Default)]
-pub struct Progress(Mutex<(u64, u64)>);
+pub struct Progress {
+    /// Completed provider read requests and definitive misses, including cached misses
+    /// and repeated reads.
+    requests: Mutex<(u64, u64)>,
+    observer: Option<Box<dyn Fn(Arc<PhaseProgress>) + Send + Sync>>,
+}
 
 impl Progress {
+    /// Calls `observer` once as each [`Phase`] starts, with nothing completed yet; the
+    /// handle follows the phase from there. It runs on the executor's thread, so it must
+    /// return quickly.
+    pub fn with_observer(observer: impl Fn(Arc<PhaseProgress>) + Send + Sync + 'static) -> Self {
+        Self {
+            observer: Some(Box::new(observer)),
+            ..Self::default()
+        }
+    }
+
+    /// Completed provider read requests and definitive misses, including cached misses
+    /// and repeated reads.
     pub fn requests(&self) -> (u64, u64) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        *self.requests.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn finish(&self, missing: bool) {
-        let mut counts = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut counts = self.requests.lock().unwrap_or_else(PoisonError::into_inner);
         counts.0 += 1;
         counts.1 += u64::from(missing);
+    }
+
+    /// Reports the start of `phase`. `None` when nothing observes it.
+    fn enter(
+        progress: Option<&Self>,
+        phase: Phase,
+        total: usize,
+        affected_slices: Option<usize>,
+        remaining_source_bytes: Option<u64>,
+    ) -> Option<Arc<PhaseProgress>> {
+        let observer = progress?.observer.as_ref()?;
+        let step = Arc::new(PhaseProgress {
+            phase,
+            total,
+            completed: AtomicUsize::new(0),
+            affected_slices,
+            remaining_source_bytes: remaining_source_bytes.map(AtomicU64::new),
+        });
+        observer(Arc::clone(&step));
+        Some(step)
     }
 }
 
@@ -573,6 +687,8 @@ pub enum Error {
     Unavailable(&'static str),
     #[error("source changed during repair: {0}")]
     Changed(&'static str),
+    #[error("source changed during repair: {}", .0.pass.reason())]
+    Lost(Loss),
     #[error("ambiguous source identity: {0}")]
     Ambiguous(&'static str),
     #[error("source provider read failed")]
@@ -598,6 +714,36 @@ impl From<infinidysk_par2::Error> for Error {
             },
             infinidysk_par2::Error::Cancelled => Self::Cancelled,
             error => Self::Content(error),
+        }
+    }
+}
+
+/// A posted article this execution had already read, from a provider or a local repair,
+/// that every eligible provider then reported missing. A corrupt copy, an inconclusive
+/// answer, a local repair that could not be read or a lost local replacement of an
+/// omitted article is never a loss.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Loss {
+    pub pass: Pass,
+    pub set: Id,
+    /// The protected source; with `range` it names one article of the resolved layout.
+    pub file: Id,
+    /// The whole article's range in the source.
+    pub range: Range<u64>,
+}
+
+/// The pass over verified slices that found a [`Loss`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pass {
+    Reconstruction,
+    Verification,
+}
+
+impl Pass {
+    const fn reason(self) -> &'static str {
+        match self {
+            Self::Reconstruction => "another article became unavailable",
+            Self::Verification => "an article disappeared during final verification",
         }
     }
 }
@@ -745,6 +891,13 @@ async fn resolve_budget(
     context: Context,
     cancel: &CancellationToken,
 ) -> Result<(Vec<Layout>, Budget), Error> {
+    let step = Progress::enter(
+        context.progress.as_deref(),
+        Phase::Sources,
+        nzb.files.len(),
+        None,
+        None,
+    );
     let cancel = cancel.child_token();
     let _stop = cancel.clone().drop_guard();
     let permit = tokio::select! {
@@ -786,6 +939,7 @@ async fn resolve_budget(
             metadata.as_deref(),
             early,
             &mut budget,
+            step.as_deref(),
         ))?;
         budget.refund(early_bytes);
         drop((sources, repeated));
@@ -864,6 +1018,19 @@ impl Budget {
         client: &Client,
         ids: &[(&str, Option<Expect>)],
     ) -> Result<Vec<Result<Body, Error>>, Error> {
+        self.read_bodies(client, ids, false).await
+    }
+
+    /// `strict` is for rereads of verified slices: a miss or bad copy is
+    /// [`PartialQuota`](infinidysk_nntp::Error::PartialQuota) while a provider skipped for
+    /// its quota may still hold the article, and a miss is
+    /// [`Repair`](infinidysk_nntp::Error::Repair) when a local copy could not be used.
+    async fn read_bodies(
+        &mut self,
+        client: &Client,
+        ids: &[(&str, Option<Expect>)],
+        strict: bool,
+    ) -> Result<Vec<Result<Body, Error>>, Error> {
         self.check()?;
         let mut output = Vec::new();
         let mut at = 0;
@@ -898,7 +1065,7 @@ impl Budget {
                 };
                 async move {
                     let limits = read.limits;
-                    let result = read.body_at(client, id, expect).await;
+                    let result = read.read_body(client, id, expect, strict).await;
                     (result, read, limits)
                 }
             }))
@@ -993,6 +1160,16 @@ impl Budget {
         id: &str,
         expect: Option<Expect>,
     ) -> Result<Body, Error> {
+        self.read_body(client, id, expect, false).await
+    }
+
+    async fn read_body(
+        &mut self,
+        client: &Client,
+        id: &str,
+        expect: Option<Expect>,
+        strict: bool,
+    ) -> Result<Body, Error> {
         self.check()?;
         let local = tokio::select! {
             biased;
@@ -1002,12 +1179,17 @@ impl Budget {
         // A repair that storage could not read is no evidence of loss: a provider failure
         // after it reports the outage, never a missing article.
         let mut outage = false;
+        // Why a strict read could not use a local copy that may still hold the article.
+        let mut unread = None;
         match local {
             Ok(Some(body)) => return Ok(body),
             Ok(None) => {}
             // A damaged local repair must not hide a provider's copy of this article.
             Err(error) => {
                 outage = matches!(error, infinidysk_nntp::Error::RepairUnavailable);
+                if strict && let infinidysk_nntp::Error::Repair(reason) = error {
+                    unread = Some(reason);
+                }
                 tracing::debug!(reason = %error, "a stored repair cannot be read; asking providers");
             }
         }
@@ -1030,10 +1212,16 @@ impl Budget {
                         self.retain_id(id.to_owned())?;
                         return Ok(body);
                     }
+                    if strict {
+                        unread = unread.or(Some("posted range differs from the requested article"));
+                    }
                 }
                 Ok(None) => {}
                 Err(error) => {
                     outage |= matches!(error, infinidysk_nntp::Error::RepairUnavailable);
+                    if strict && let infinidysk_nntp::Error::Repair(reason) = error {
+                        unread = unread.or(Some(reason));
+                    }
                     tracing::debug!(reason = %error, "a legacy repair cannot be read; asking providers");
                 }
             }
@@ -1046,21 +1234,38 @@ impl Budget {
         if self.limits.decoded_bytes < MAX_DECODED_LEN as u64 {
             return Err(Error::Limit("decoded byte"));
         }
+        let (probe, run) = (self.probe.as_ref(), self.run.as_ref());
+        let read = async {
+            if strict {
+                client.repair_body(id, probe, run, expect).await
+            } else {
+                client
+                    .provider_body_placed_within(id, Workload::Health, probe, run, expect)
+                    .await
+            }
+        };
         let result = tokio::select! {
             biased;
             () = self.cancel.cancelled() => return Err(Error::Cancelled),
-            result = client.provider_body_placed_within(id, Workload::Health, self.probe.as_ref(), self.run.as_ref(), expect) => result,
+            result = read => result,
         };
         // The run's limit: no verdict on the article, like the decoded-byte limit.
         if matches!(result, Err(infinidysk_nntp::Error::BudgetSpent)) {
             return Err(Error::Limit("provider download"));
         }
+        let missing = matches!(result, Err(infinidysk_nntp::Error::NotFound));
+        let unread = unread.filter(|_| missing);
         if let Some(progress) = &self.progress {
-            progress.finish(!outage && matches!(result, Err(infinidysk_nntp::Error::NotFound)));
+            progress.finish(missing && !outage && unread.is_none());
         }
         let bytes = match &result {
             Ok(body) => body.data.len().min(MAX_DECODED_LEN),
             Err(infinidysk_nntp::Error::NotFound) => 0,
+            Err(infinidysk_nntp::Error::PartialQuota(answer))
+                if matches!(**answer, infinidysk_nntp::Error::NotFound) =>
+            {
+                0
+            }
             Err(_) => MAX_DECODED_LEN,
         };
         self.limits.decoded_bytes = self
@@ -1081,7 +1286,7 @@ impl Budget {
             Error::Source(if outage {
                 infinidysk_nntp::Error::RepairUnavailable
             } else {
-                error
+                unread.map_or(error, infinidysk_nntp::Error::Repair)
             })
         })
     }
@@ -1457,10 +1662,12 @@ async fn run(
     metadata: Option<&infinidysk_core::FileMeta>,
     mut early: Option<Early<'_>>,
     budget: &mut Budget,
+    step: Option<&PhaseProgress>,
 ) -> Result<Vec<Layout>, Error> {
     let mut resolved: Vec<Option<Layout>> = (0..sources.len()).map(|_| None).collect();
     let mut reason = "a protected source could not be identified; surviving checksums or trusted stored metadata are needed";
     for (file, candidate) in files.iter().enumerate() {
+        complete(step, file);
         budget.check()?;
         budget.scratch(0)?;
         let memory = budget.limits.memory_bytes;
@@ -1540,6 +1747,7 @@ async fn run(
             Ok(Observed::Stop(error)) | Err(error) => return Err(error),
         }
     }
+    complete(step, files.len());
     if sources
         .iter()
         .zip(&resolved)

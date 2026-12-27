@@ -139,14 +139,15 @@ pub struct Body {
     pub data: Bytes,
     /// Zero-based offset of `data` within the file.
     pub offset: u64,
-    /// Size of the whole file from `=ybegin size=`.
+    /// Size of the whole file from `=ybegin size=`, or `0` when absent.
     pub file_size: u64,
     /// One-based part number, for multipart posts.
     pub part: Option<u32>,
     /// Number of parts the file was posted in, from `=ybegin total=`.
     pub total: Option<u32>,
     /// Bytes the yEnc headers announce: the `=ypart` span, or `=ybegin size=` for a
-    /// single-part article. It can differ from `data`'s length on posts SABnzbd keeps.
+    /// single-part article (`0` when `=ybegin size=` is absent). It can differ from
+    /// `data`'s length on posts SABnzbd keeps.
     pub announced: u64,
 }
 
@@ -247,13 +248,13 @@ impl Expect {
 /// layout expects it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Placement {
-    /// Zero-based offset from `=ypart begin=`, or 0 for a single-part article.
+    /// Zero-based offset from `=ypart` (or 0 for a single-part article).
     pub offset: u64,
     /// Bytes the headers announce.
     pub len: u64,
     /// Bytes that decoded, when the article was read to its end.
     pub decoded: Option<u64>,
-    /// `=ybegin size=`.
+    /// `=ybegin size=`, or `0` when absent.
     pub file_size: u64,
     pub part: Option<u32>,
     pub total: Option<u32>,
@@ -281,8 +282,18 @@ pub fn field<T: FromStr>(line: &[u8], key: &[u8]) -> Option<T> {
     raw_field(line, key)?.parse().ok()
 }
 
+/// Parses a hexadecimal CRC-32 field from a `=yend` trailer line.
+///
+/// Accepts up to 64-bit hex values (1–16 hex digits, plus arbitrary leading zeros) and
+/// keeps the low 32 bits so wide CRCs emitted by some posters are still verified, matching
+/// SABnzbd's 64-bit truncation. Unparseable or >64-bit values return `None` (treated by
+/// framing as no posted CRC).
+#[must_use]
 pub fn crc_field(line: &[u8], key: &[u8]) -> Option<u32> {
-    u32::from_str_radix(raw_field(line, key)?, 16).ok()
+    #[allow(clippy::cast_possible_truncation)] // Keeps the low 32 bits of up to 64-bit CRCs.
+    u64::from_str_radix(raw_field(line, key)?, 16)
+        .ok()
+        .map(|value| value as u32)
 }
 
 #[cfg(test)]
@@ -348,6 +359,38 @@ mod tests {
             Some(0xabc)
         );
         assert_eq!(crc_field(b"end size=5 pcrc32=0aBc\r\n", b"crc32"), None);
+        // 9-to-16-digit hex CRCs (including sign-extended 64-bit values and leading zeros)
+        // keep their low 32 bits, matching SABnzbd.
+        assert_eq!(
+            crc_field(b"end size=5 pcrc32=ffffffffdeadbeef\r\n", b"pcrc32"),
+            Some(0xdead_beef)
+        );
+        assert_eq!(
+            crc_field(b"end size=5 crc32=100000001\r\n", b"crc32"),
+            Some(0x0000_0001)
+        );
+        assert_eq!(
+            crc_field(
+                b"end size=5 pcrc32=000000000000000000deadbeef\r\n",
+                b"pcrc32"
+            ),
+            Some(0xdead_beef)
+        );
+        // Empty, non-hex, and >64-bit non-zero values return None; leading `+` still parses
+        // like `u32::from_str_radix` so signed tokens do not silently disable CRC checking.
+        assert_eq!(crc_field(b"end size=5 pcrc32=\r\n", b"pcrc32"), None);
+        assert_eq!(
+            crc_field(b"end size=5 pcrc32=+deadbeef\r\n", b"pcrc32"),
+            Some(0xdead_beef)
+        );
+        assert_eq!(
+            crc_field(b"end size=5 pcrc32=0xdeadbeef\r\n", b"pcrc32"),
+            None
+        );
+        assert_eq!(
+            crc_field(b"end size=5 pcrc32=10000000000000000\r\n", b"pcrc32"),
+            None
+        );
     }
 
     #[test]

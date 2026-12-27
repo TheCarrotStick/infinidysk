@@ -10,8 +10,8 @@ use axum::http::{Request, StatusCode, header};
 use http_body_util::BodyExt;
 use infinidysk::config::ConfigStore;
 use infinidysk::sab::{Sab, router};
-use infinidysk_core::{ItemId, ItemKind, JobId};
-use infinidysk_db::{Db, HistoryEntry, Item, JobStatus};
+use infinidysk_core::{BlobId, ItemId, ItemKind, JobId};
+use infinidysk_db::{Db, HistoryEntry, Item, JobStatus, QueueEntry};
 use infinidysk_nntp::{Client, Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode};
 use infinidysk_queue::Queue;
 use serde_json::Value;
@@ -84,6 +84,102 @@ async fn the_sabnzbd_url_base_answers_like_the_root() {
     let (code, body) = send(&app, req).await;
     assert_eq!(code, StatusCode::OK);
     assert!(body["queue"].is_object());
+}
+
+#[tokio::test]
+async fn queue_reports_sab_fields_and_totals_before_filtering_and_paging() {
+    let (app, db) = setup().await;
+    let (code, body) = send(&app, get("mode=queue&limit=50&apikey=key")).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(body["status"], true);
+    assert_eq!(body.get("error"), Some(&Value::Null));
+    let queue = &body["queue"];
+    assert_eq!(queue["version"], "4.5.1");
+    assert_eq!(queue["status"], "Idle");
+    assert_eq!(queue["slots"], serde_json::json!([]));
+    assert_eq!(queue["limit"], 50);
+    assert_eq!(queue["finish"], 50);
+    assert_eq!(queue["noofslots_total"], 0);
+    assert_eq!(queue["mb"], "0.00");
+    assert_eq!(queue["sizeleft"], "0 B");
+    assert_eq!(queue["have_quota"], false);
+    for field in ["quota", "left_quota", "diskspace1_norm", "diskspace2_norm"] {
+        assert_eq!(queue[field], "0 ", "{field}");
+    }
+    for field in [
+        "diskspace1",
+        "diskspace2",
+        "diskspacetotal1",
+        "diskspacetotal2",
+    ] {
+        assert_eq!(queue[field], "0.00", "{field}");
+    }
+    assert_eq!(queue["paused_all"], false);
+    assert_eq!(queue["have_warnings"], "0");
+    assert_eq!(queue["cache_art"], "0");
+    assert_eq!(queue["cache_size"], "0 B");
+    assert_eq!(queue.get("finishaction"), Some(&Value::Null));
+
+    // Seed the stored values directly, including the 1.x default for post-processing.
+    for (i, (category, total_bytes, post_processing, paused)) in [
+        ("tv", 150, 2, false),
+        ("tv", 1_572_864, -1, false),
+        // All 150 bytes of the first job bring the total just above the rounding boundary.
+        ("other", 529_400, 0, false),
+        ("other", 1_048_576, 0, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let job = QueueEntry {
+            id: JobId::new(),
+            created_at: 1_700_000_000_123 + i64::try_from(i).unwrap(),
+            file_name: format!("job-{i}.nzb"),
+            job_name: format!("job-{i}"),
+            category: category.into(),
+            priority: 0,
+            post_processing,
+            nzb_blob: BlobId::new(),
+            nzb_size: 0,
+            total_bytes,
+            paused,
+            retry_at: None,
+            attempts: 0,
+            stuck_count: 0,
+            last_error: None,
+            content_hash: None,
+        };
+        db.enqueue(&job, &[]).await.unwrap();
+    }
+    let (_, body) = send(&app, get("mode=queue&apikey=key")).await;
+    let slot = &body["queue"]["slots"][0];
+    assert_eq!(slot["size"], "150 B");
+    assert_eq!(slot["sizeleft"], "150 B");
+    assert_eq!(slot["time_added"], 1_700_000_000);
+    assert_eq!(slot["unpackopts"], "2");
+    assert_eq!(slot["avg_age"], "-");
+    assert_eq!(slot["script"], "None");
+    assert_eq!(slot["labels"], serde_json::json!([]));
+    assert_eq!(slot["password"], "");
+    assert_eq!(slot["mbmissing"], "0.00");
+    assert_eq!(slot.get("direct_unpack"), Some(&Value::Null));
+
+    send(&app, get("mode=pause&apikey=key")).await;
+    let (_, body) = send(&app, get("mode=queue&cat=tv&start=1&limit=1&apikey=key")).await;
+    let queue = &body["queue"];
+    assert_eq!(queue["status"], "Paused");
+    assert_eq!(queue["paused"], true);
+    assert_eq!(queue["start"], 1);
+    assert_eq!(queue["finish"], 2);
+    assert_eq!(queue["noofslots_total"], 3);
+    assert_eq!(queue["noofslots"], 2);
+    assert_eq!(queue["slots"].as_array().unwrap().len(), 1);
+    assert_eq!(queue["slots"][0]["size"], "1.5 MB");
+    assert_eq!(queue["slots"][0]["unpackopts"], "0");
+    assert_eq!(queue["mb"], "2.01");
+    assert_eq!(queue["mbleft"], "2.01");
+    assert_eq!(queue["size"], "2.0 MB");
+    assert_eq!(queue["sizeleft"], "2.0 MB");
 }
 
 #[tokio::test]
@@ -329,7 +425,7 @@ async fn addurl_follows_redirects_and_records_failures() {
             route(|headers: header::HeaderMap| async move {
                 if headers
                     .get(header::USER_AGENT)
-                    .is_some_and(|ua| ua == "SABnzbd/5.1.3")
+                    .is_some_and(|ua| ua == "SABnzbd/5.2.0")
                 {
                     Ok(NZB)
                 } else {
@@ -499,6 +595,15 @@ async fn legacy_external_nzo_id_works_for_queue_and_history_lookup_and_responses
     assert_eq!(body["nzo_ids"], serde_json::json!([ext_id]));
     assert!(db.queue().await.unwrap()[0].paused);
 
+    // A bulk call skips ids it does not know and names a job once, whichever id it came by.
+    let bulk = |value: &str| get(&format!("mode=queue&name=resume&value={value}&apikey=key"));
+    let (_, body) = send(&app, bulk("unknown")).await;
+    assert_eq!(body["nzo_ids"], serde_json::json!([]), "{body}");
+    assert!(db.queue().await.unwrap()[0].paused);
+    let (_, body) = send(&app, bulk(&format!("unknown,{ext_id},{}", job.id))).await;
+    assert_eq!(body["nzo_ids"], serde_json::json!([ext_id]), "{body}");
+    assert!(!db.queue().await.unwrap()[0].paused);
+
     // Move the job to history and verify nzo_ids filter, response, and delete all work.
     let content = db.item(ItemId::CONTENT).await.unwrap().unwrap();
     let category = Item::child(&content, "tv", ItemKind::Directory).unwrap();
@@ -531,6 +636,19 @@ async fn legacy_external_nzo_id_works_for_queue_and_history_lookup_and_responses
     assert_eq!(code, StatusCode::OK, "{body}");
     assert_eq!(body["history"]["slots"].as_array().unwrap().len(), 1);
     assert_eq!(body["history"]["slots"][0]["nzo_id"], ext_id);
+
+    // A listing refuses an unknown id instead of leaving it out; a delete removes nothing.
+    let (code, body) = send(
+        &app,
+        get(&format!("mode=history&nzo_ids={ext_id},unknown&apikey=key")),
+    )
+    .await;
+    assert_eq!(code, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"], "Invalid nzo_ids parameter: 'unknown'");
+    let delete = get("mode=history&name=delete&value=unknown&apikey=key");
+    let (_, body) = send(&app, delete).await;
+    assert_eq!(body["status"], true, "{body}");
+    assert_eq!(db.history().await.unwrap().len(), 1);
 
     let (_, body) = send(
         &app,

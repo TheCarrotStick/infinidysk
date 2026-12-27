@@ -1,4 +1,4 @@
-import { type FormEvent, type ReactNode, useEffect, useRef, useState } from "react";
+import { type FormEvent, type ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -23,6 +23,7 @@ import type { MessageKey } from "../i18n";
 import {
   copyPending,
   copyText,
+  isObject,
   MASK,
   notAPassword,
   type Settings as Doc,
@@ -64,6 +65,7 @@ import {
   InfoTip,
   Loading,
   Locked,
+  NumberInput,
   OptionCards,
   PageHeader,
   SettingsSection,
@@ -101,7 +103,6 @@ function randomKey(): string {
   return Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 /** The value at a dotted settings path, like `sab.api_key`. */
 const at = (doc: unknown, path: string): unknown => path.split(".").reduce((v, k) => (isObject(v) ? v[k] : undefined), doc);
@@ -187,7 +188,7 @@ const categoryDescriptions: Record<Slug, MessageKey> = {
   library: "settings.category.library.description",
   imports: "settings.category.imports.description",
   health: "settings.category.health.description",
-  "download-client": "settings.category.download_client.description",
+  "download-client": "settings.category.download_client.overview",
   notifications: "settings.category.notifications.description",
   access: "settings.category.access.description",
   network: "settings.category.network.description",
@@ -599,7 +600,7 @@ function RestartBanner({ required }: { required: boolean }) {
             <AlertDialogDescription>
               {/* Whole sentences, each its own message, shown one after another. */}
               {[
-                t("settings.restart.description"),
+                t("settings.restart.applies"),
                 reads + imports === 0 && t("settings.restart.idle"),
                 reads > 0 && t("settings.restart.streams", { count: reads }),
                 imports > 0 && t("settings.restart.imports", { count: imports }),
@@ -701,19 +702,47 @@ export function Settings() {
   const bucketEstimate = useBucketEstimate(slug === "health" && !!settings.data && bucketShown(settings.data));
   const [preview, setPreview] = useState<PreviewRequest | null>(null);
   const [refused, setRefused] = useState<PreviewRequest | null>(null);
-  // The server document the draft started from, so updates from elsewhere keep the user's edits.
-  const base = useRef<Doc | null>(null);
+  // The server's answer the draft started from, so updates from elsewhere keep the user's edits.
+  const base = useRef<Schemas["SettingsView"] | null>(null);
   // The draft the last save sent, so a field error goes once the user edits that field.
   const submitted = useRef<Doc | null>(null);
+  // The drafts sent since `base`, oldest first, until the page knows whether the server stored them.
+  const inFlight = useRef<Doc[]>([]);
+  // The draft on the page now, so a finished save knows whether edits followed it.
+  const latest = useRef(draft);
+  useLayoutEffect(() => {
+    latest.current = draft;
+  }, [draft]);
+  const saving = save.isPending;
+  // A save failed and no read told how it ended, so the server may hold what it sent. Only a read ends this, not
+  // Discard or leaving the page. Browsers may round the clock; a read at the same time counts as older, which only
+  // keeps the buttons enabled and the maintenance jobs waiting.
+  const unread = settings.dataUpdatedAt <= save.unreadSince;
+  // Discard drops the error and the draft, so nothing is left to save even while the settings are unread.
+  const unconfirmed = save.isError && unread;
   useEffect(() => {
-    if (!settings.data) return;
+    // Server data waits while a save runs: only its end tells what the draft is based on.
+    if (!settings.data || saving || unconfirmed) return;
     const next = settings.data.settings;
     // React may run the updater after this effect returns, so it must not read the ref.
-    const prev = base.current;
-    setDraft((d) => (d && prev ? (rebase(d, prev, next) as Doc) : next));
-    base.current = next;
-  }, [settings.data]);
-  const dirty = !!draft && !!settings.data && !same(draft, settings.data.settings);
+    const prev = base.current?.settings;
+    const sent = inFlight.current;
+    setDraft((d) => {
+      if (!d || !prev) return next;
+      // An edit made after a save was sent stays, even one back to the old value.
+      let doc = next;
+      let from = prev;
+      for (const to of [...sent, d]) {
+        doc = rebase(to, from, doc) as Doc;
+        from = to;
+      }
+      return doc;
+    });
+    base.current = settings.data;
+    inFlight.current = [];
+  }, [settings.data, saving, unconfirmed]);
+  // Until the end of a save is known, even the old value is a change from what it sent.
+  const dirty = !!draft && !!settings.data && (saving || unconfirmed || !same(draft, settings.data.settings));
   // An open notification sheet with unsaved edits. It saves on its own, so only leaving the page checks it.
   const [sheetDirty, setSheetDirty] = useState(false);
   const leaving = dirty || sheetDirty;
@@ -737,10 +766,13 @@ export function Settings() {
   const locked = (path: string) => view.locked.some((l) => l === path || path.startsWith(`${l}.`) || l.startsWith(`${path}.`));
   const patch = <K extends keyof Doc>(key: K, value: Partial<Doc[K]>) =>
     setDraft((d) => (d ? { ...d, [key]: { ...d[key], ...value } } : d));
-  // The server may rewrite what it stores (secrets come back masked), so the saved document replaces the draft.
-  const reset = (doc: Doc) => {
-    setDraft(doc);
+  const discard = () => {
+    setDraft(view.settings);
+    inFlight.current = [];
     setRefused(null);
+    save.reset();
+    // The settings on the page may be older than what the failed save stored.
+    if (unread) void settings.refetch();
   };
   const saved = view.settings;
   const ssoSaved = saved.auth.oidc.issuer !== "";
@@ -767,14 +799,22 @@ export function Settings() {
   const bucket = bucketGate(view.settings.par2_bucket, view.revision, draft.par2_bucket, tested(bucketCheck));
   const send = () => {
     // Only what this page changed, on the revision it was read at: a stale page must not
-    // revert the provider proxy or any other setting saved elsewhere.
+    // revert the provider proxy or any other setting saved elsewhere. That is `base`, not
+    // `view`, which may be newer than the draft while nobody knows how the last save ended.
+    const from = base.current ?? view;
     submitted.current = draft;
-    save.mutate({ revision: view.revision, changes: changed(draft, view.settings) }, {
-      onSuccess: (view) => {
-        reset(view.settings);
+    inFlight.current.push(draft);
+    save.mutate({ revision: from.revision, changes: changed(draft, from.settings) }, {
+      onSuccess: () => {
+        // What was sent is saved, so the effect above replaces it with the server's version (secrets come back
+        // masked) and keeps the edits made since.
+        base.current = { ...from, settings: draft };
+        inFlight.current = [];
+        setRefused(null);
         // The save moved the revision, so an earlier test no longer counts.
         bucketCheck.reset();
-        toast.success(t("settings.save.done"));
+        // The save bar stays for those edits, and the usual corner would cover its buttons.
+        toast.success(t("settings.save.done"), same(latest.current, draft) ? undefined : { position: "top-right" });
       },
     });
   };
@@ -851,7 +891,7 @@ export function Settings() {
           <form id="settings" onSubmit={submit}>
             {category.slug === "download-client" && (
               <Section category={category}>
-                <SettingsPanel title={t("settings.sab.connection")}>
+                <SettingsPanel title={t("settings.sab.arr_connection")}>
                   <CopyField
                     id="sab-host"
                     label={t("settings.sab.host")}
@@ -885,8 +925,11 @@ export function Settings() {
                     locked={locked("sab.api_key")}
                     generate
                     reveal={{ path: "sab.api_key", label: t("settings.sab.api_key_reveal") }}
+                    hint={t("settings.sab.api_key_hint")}
                     onChange={(api_key) => patch("sab", { api_key })}
                   />
+                </SettingsPanel>
+                <SettingsPanel title={t("settings.sab.streaming_access")}>
                   <SecretField
                     id="sab-unread-key"
                     label={t("settings.sab.unread_key")}
@@ -895,7 +938,7 @@ export function Settings() {
                     locked={locked("sab.unread_api_key")}
                     generate
                     reveal={{ path: "sab.unread_api_key", label: t("settings.sab.unread_key_reveal") }}
-                    hint={t("settings.sab.unread_key_hint")}
+                    hint={t("settings.sab.unread_key_use")}
                     tip={{ about: t("settings.sab.unread_key_about"), text: t("settings.sab.unread_key_tip") }}
                     error={fieldError("sab.unread_api_key", "sab.api_key")}
                     action={
@@ -908,7 +951,7 @@ export function Settings() {
                     onChange={(unread_api_key) => patch("sab", { unread_api_key })}
                   />
                 </SettingsPanel>
-                <SettingsPanel title={t("settings.sab.categories")}>
+                <SettingsPanel title={t("settings.sab.categories_scope")}>
                   <Field
                     id="categories"
                     label={label(t("settings.sab.categories"), "sab.categories")}
@@ -917,6 +960,7 @@ export function Settings() {
                     <TagInput
                       id="categories"
                       disabled={locked("sab.categories")}
+                      remove={(name) => t("settings.sab.categories_remove", { name })}
                       value={draft.sab.categories}
                       onChange={(categories) => patch("sab", { categories })}
                     />
@@ -1122,6 +1166,7 @@ export function Settings() {
                     <Slider
                       id="health-import-percent"
                       aria-label={t("settings.imports.sample")}
+                      aria-valuetext={draft.health.import_check_percent === 100 ? t("settings.every_segment") : pct(draft.health.import_check_percent)}
                       min={5}
                       max={100}
                       step={5}
@@ -1162,16 +1207,14 @@ export function Settings() {
                     hint={t("settings.imports.retention_hint")}
                     error={fieldError("queue.nzb_retention_days")}
                   >
-                    <Input
+                    <NumberInput
                       id="queue-retention"
-                      type="number"
                       className="w-28"
                       min={0}
                       max={3650}
-                      required
                       disabled={locked("queue.nzb_retention_days")}
                       value={draft.queue.nzb_retention_days}
-                      onChange={(e) => patch("queue", { nzb_retention_days: Number(e.target.value) })}
+                      onChange={(nzb_retention_days) => patch("queue", { nzb_retention_days })}
                     />
                   </Field>
                 </SettingsPanel>
@@ -1217,6 +1260,7 @@ export function Settings() {
                     <Slider
                       id="health-percent"
                       aria-label={t("settings.health.sample")}
+                      aria-valuetext={draft.health.check_percent === 100 ? t("settings.every_segment") : pct(draft.health.check_percent)}
                       min={5}
                       max={100}
                       step={5}
@@ -1247,7 +1291,6 @@ export function Settings() {
                   {draft.health.auto_repair && (
                     <Field
                       id="health-unowned"
-                      layout="row"
                       label={label(t("settings.health.unowned"), "health.unowned_action")}
                       hint={t("settings.health.unowned_hint")}
                     >
@@ -1256,7 +1299,7 @@ export function Settings() {
                         value={draft.health.unowned_action}
                         onValueChange={(v) => patch("health", { unowned_action: v as Doc["health"]["unowned_action"] })}
                       >
-                        <SelectTrigger id="health-unowned" className="w-full">
+                        <SelectTrigger id="health-unowned" className="min-h-8 w-full py-1 text-left whitespace-normal data-[size=default]:h-auto *:data-[slot=select-value]:line-clamp-none">
                           <SelectValue />
                         </SelectTrigger>
                         <SelectContent>
@@ -1273,6 +1316,15 @@ export function Settings() {
                     disabled={locked("health.degraded_tolerance")}
                     checked={draft.health.degraded_tolerance}
                     onChange={(degraded_tolerance) => patch("health", { degraded_tolerance })}
+                  />
+                  <Toggle
+                    id="health-par2"
+                    label={label(t("settings.health.par2"), "health.par2_repair")}
+                    aside={<InfoTip label={t("settings.health.par2_about")}>{t("settings.health.par2_tip")}</InfoTip>}
+                    hint={t("settings.health.par2_hint")}
+                    disabled={locked("health.par2_repair")}
+                    checked={draft.health.par2_repair}
+                    onChange={(par2_repair) => patch("health", { par2_repair })}
                   />
                 </SettingsPanel>
                 {bucketShown(view) && (
@@ -1307,11 +1359,15 @@ export function Settings() {
                   value={draft.maintenance}
                   locked={locked}
                   invalid={invalid}
+                  // Until the end of a save is known, neither is what the server holds, so the jobs wait then too,
+                  // also after Discard.
                   unreadScopeDirty={
+                    saving ||
+                    unread ||
                     draft.maintenance.unread_days !== saved.maintenance.unread_days ||
                     !same(draft.maintenance.unread_categories, saved.maintenance.unread_categories)
                   }
-                  recoveryBudgetDirty={draft.maintenance.recovery_download_mb !== saved.maintenance.recovery_download_mb}
+                  recoveryBudgetDirty={saving || unread || draft.maintenance.recovery_download_mb !== saved.maintenance.recovery_download_mb}
                   onChange={(maintenance) => setDraft((d) => (d ? { ...d, maintenance } : d))}
                 />
               </Section>
@@ -1542,7 +1598,7 @@ export function Settings() {
             {category.slug === "access" && (
               <Section category={category}>
                 <SettingsPanel title={t("settings.access.sign_in")}>
-                  <div className="space-y-3">
+                  <div className="@container space-y-3">
                     <Label>{label(t("settings.access.mode.label"), "auth.mode")}</Label>
                     <OptionCards
                       label={t("settings.access.mode.label")}
@@ -1804,8 +1860,7 @@ export function Settings() {
         description={t(categoryDiscards[category.slug])}
         onKeep={() => blocker.reset?.()}
         onDiscard={() => {
-          reset(view.settings);
-          save.reset();
+          discard();
           blocker.proceed?.();
         }}
       />
@@ -1831,10 +1886,10 @@ export function Settings() {
           <Button
             type="button"
             variant="outline"
-            disabled={!dirty || save.isPending}
+            // After a failed save there may be nothing to discard but the error.
+            disabled={!(dirty || save.isError) || save.isPending}
             onClick={() => {
-              reset(view.settings);
-              save.reset();
+              discard();
               // The save bar goes away with the edits; keep focus on the category heading instead of <body>.
               document.querySelector<HTMLElement>('main [data-slot="section-title"]')?.focus();
             }}

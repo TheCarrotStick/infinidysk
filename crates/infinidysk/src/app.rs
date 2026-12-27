@@ -377,7 +377,8 @@ pub struct DatabaseUnreachable(String);
 ///
 /// 1. `open`: the database, with a pending restore, the switch to PostgreSQL and the
 ///    import of a C# install. It can end `serve` before anything else starts.
-/// 2. `load_settings`.
+/// 2. `load_settings`, then the repair jobs a crash interrupted are settled, also when
+///    repairs are off.
 /// 3. `start_providers`: provider usage and its task, the NNTP client, the saved repair
 ///    articles, the task that keeps idle connections warm.
 /// 4. The database statistics task.
@@ -390,7 +391,7 @@ pub struct DatabaseUnreachable(String);
 /// 11. The task that saves read times, then metrics.
 /// 12. The counter of C# STRM key uses, `WebDAV`, the live settings, the admin account,
 ///     the SAB API, the Arr client.
-/// 13. Cleanup, the library, repairs (an experiment), the repair bucket connection (an
+/// 13. Cleanup, the library, repairs (when they are on), the repair bucket connection (an
 ///     experiment; it does not wait for the bucket), backups, maintenance, Arr discovery,
 ///     the update check, the PostgreSQL migration worker.
 /// 14. The admin API and the routes, then the HTTP server.
@@ -480,6 +481,10 @@ pub async fn serve_with_primary(
         .await
         .context("recording the running version")?;
     let (store, settings, tuning) = load_settings(&db, &overrides, &default_cache_dir).await?;
+    // Before any task can read or claim these jobs, also when repairs are off.
+    db.resume_par2(infinidysk_db::now_ms())
+        .await
+        .context("settling interrupted repair jobs")?;
 
     let Providers {
         quotas,
@@ -502,13 +507,8 @@ pub async fn serve_with_primary(
     notifications.configure(&settings.notification_destinations);
     let queue_events = Arc::clone(&notifications);
     let queue = Arc::new(
-        Queue::new(db.clone(), Arc::clone(&client)).with_import_observer(move |job, status| {
-            let event = match status {
-                infinidysk_db::JobStatus::Failed => config::NotificationEvent::ImportFailed,
-                infinidysk_db::JobStatus::Completed => config::NotificationEvent::ImportCompleted,
-            };
-            queue_events.emit(event, job.0);
-        }),
+        Queue::new(db.clone(), Arc::clone(&client))
+            .with_import_observer(move |job| queue_events.emit_import(job)),
     );
     queue.restore().await.context("loading the queue pause")?;
     queue.set_concurrency(settings.queue.concurrency.into());
@@ -565,6 +565,7 @@ pub async fn serve_with_primary(
     // are loaded below.
     let link_removal = Arc::new(crate::link_removal::Hook::default());
     let health_events = Arc::clone(&notifications);
+    let health_queue = Arc::clone(&queue);
     let health = Health::new(db.clone(), Arc::clone(&client), arr_rx, health_rx)
         .context("setting up health checks")?
         .with_link_removal(link_removal.remover())
@@ -574,7 +575,7 @@ pub async fn serve_with_primary(
             } else {
                 config::NotificationEvent::HealthRecovered
             };
-            health_events.emit(event, item.0);
+            health_events.emit_file(event, item.id.0, health_queue.file_report_name(item));
         })
         .with_category_owner(move |arr, folder| categories.owns_folder(arr, folder));
     let (health, busy) = gate_health(health, &queue, &vfs, analyzes, boot);
@@ -587,8 +588,10 @@ pub async fn serve_with_primary(
         "playback-damage",
         record_playback_damage(fault_rx, Arc::clone(&health), db.clone()),
     );
-    if !infinidysk_core::experiments().is_empty() {
-        tracing::warn!(experiments = ?infinidysk_core::experiments(), "experiments on");
+    let mut experiments = infinidysk_core::experiments().to_vec();
+    experiments.retain(|name| name != "par2-repair");
+    if !experiments.is_empty() {
+        tracing::warn!(?experiments, "experiments on");
     }
     trace_reads(boot, &vfs);
     let unread = crate::metrics::unread::Unread::load(&db, replaced)
@@ -709,6 +712,7 @@ pub async fn serve_with_primary(
         tuning,
         default_cache_dir,
         experiments: settings.experiments.clone(),
+        par2_repair: settings.health.par2_repair,
         rclone_rc: settings.rclone_rc.clone(),
         handoff: Arc::clone(&handoff),
     };
@@ -1108,7 +1112,16 @@ async fn load_settings(
     crate::maintenance::schedule_dead_links(db, &mut store).await;
     // Keep the startup snapshot out of the server future as settings grow.
     let settings = Box::new(store.settings().clone());
-    infinidysk_core::enable_experiments(&settings.experiments);
+    // ponytail: the PAR2 setting still uses the switch it had as an experiment, which is
+    // read once per process. Pass it to each part when it should apply without a restart.
+    let mut on = settings.experiments.clone();
+    on.extend(
+        settings
+            .health
+            .par2_repair
+            .then(|| "par2-repair".to_owned()),
+    );
+    infinidysk_core::enable_experiments(&on);
     let tuning = effective_tuning(&settings.performance, default_cache_dir);
     Ok((store, settings, tuning))
 }
@@ -1588,6 +1601,7 @@ pub struct Live {
     /// The disk cache folder when none is saved: `cache` in the config folder.
     default_cache_dir: String,
     experiments: Vec<String>,
+    par2_repair: bool,
     /// The rclone RC client is built at startup.
     rclone_rc: config::RcloneRc,
     handoff: Arc<crate::handoff::Writer>,
@@ -1745,6 +1759,7 @@ impl Live {
             || tuning.fuse_max_readahead_kb != self.tuning.fuse_max_readahead_kb
             || tuning.fuse_max_background != self.tuning.fuse_max_background
             || settings.experiments != self.experiments
+            || settings.health.par2_repair != self.par2_repair
             || ((settings.rclone_rc.enabled || self.rclone_rc.enabled)
                 && settings.rclone_rc != self.rclone_rc)
     }

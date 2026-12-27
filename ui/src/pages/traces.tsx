@@ -7,6 +7,7 @@ import { api, body, type Schemas } from "../api/client";
 import { ago, bytes, fixed, nanos, num, pct, stamp, time } from "../format";
 import type { MessageKey } from "../i18n";
 import { cn } from "@/lib/utils";
+import { Slider } from "@/components/ui/slider";
 import { Button } from "@/components/ui/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
@@ -418,7 +419,7 @@ export function TracePage() {
           </a>
         </Button>
       </PageHeader>
-      {trace.isPending ? <Loading /> : trace.isError ? <Failure error={trace.error} /> : <TraceBody {...trace.data} />}
+      {trace.isPending ? <Loading /> : trace.isError ? <Failure error={trace.error} /> : <TraceBody key={id} {...trace.data} />}
     </>
   );
 }
@@ -561,7 +562,7 @@ export function TraceBody({ header, events }: { header: Header; events: TraceEve
       },
     );
   }
-  const samples = events.filter((e) => e.type === "sample");
+  const samples = useMemo(() => events.filter((e) => e.type === "sample"), [events]);
 
   return (
     <>
@@ -658,38 +659,132 @@ function Attribution({ summary }: { summary: Summary }) {
 
 type Sample = Extract<TraceEvent, { type: "sample" }>;
 
-/** Read-ahead state once a second: how far ahead the read was and what was free. */
+// Samples depend on reader polls and stalls. Allow a second of drift between
+// regular polls without showing a gap.
+const SAMPLE_GAP_NS = 2e9;
+
+/** Keep the low point, the peak and any sampling gap of each interval, even on a phone. */
+function samplePlot(samples: Sample[]) {
+  const start = samples[0]!.at_ns;
+  const last = samples.at(-1)!;
+  const width = Math.max(SAMPLE_GAP_NS, Math.ceil((last.at_ns - start + 1) / 96));
+  const bucket = (x: Sample) => Math.floor((x.at_ns - start) / width);
+  const count = bucket(last) + 1;
+  const bars = Array<{ ready: number; total: number } | null>(count).fill(null);
+  // On a long read an interval can hold both samples and a gap, so its bar cannot show the gap.
+  const unsampled = Array<boolean>(count).fill(false);
+  const gaps = { count: 0, longest: 0, at: 0 };
+  let low = 0;
+  let peak = 0;
+  samples.forEach((x, i) => {
+    const index = bucket(x);
+    const total = x.ready + x.in_flight;
+    const bar = (bars[index] ??= { ready: x.ready, total });
+    bar.ready = Math.min(bar.ready, x.ready);
+    bar.total = Math.max(bar.total, total);
+    if (x.ready < samples[low]!.ready) low = i;
+    peak = Math.max(peak, total);
+    const before = samples[i - 1];
+    const gap = before ? x.at_ns - before.at_ns : 0;
+    if (before && gap > SAMPLE_GAP_NS) {
+      unsampled.fill(true, bucket(before), Math.ceil((x.at_ns - start) / width));
+      gaps.count += 1;
+      if (gap > gaps.longest) {
+        gaps.longest = gap;
+        gaps.at = before.at_ns;
+      }
+    }
+  });
+  return { bars, unsampled, gaps, low, peak, bucket };
+}
+
+/** The overview shows the range. The scrubber steps through individual samples. */
 function Samples({ samples }: { samples: Sample[] }) {
   const { t } = useTranslation();
-  const peak = Math.max(1, ...samples.map((x) => x.in_flight + x.ready));
-  const low = samples.reduce((a, b) => (b.ready < a.ready ? b : a));
+  const { bars, unsampled, gaps, low, peak, bucket } = useMemo(() => samplePlot(samples), [samples]);
+  const min = samples[low]!;
+  const [selected, setSelected] = useState(min.at_ns);
+  const [sliding, setSliding] = useState(false);
+  const found = samples.findIndex((sample) => sample.at_ns === selected);
+  const index = found < 0 ? low : found;
+  const x = samples[index]!;
+  const previous = samples[index - 1];
+  const next = samples[index + 1];
+  const detail = t("traces.samples.bar", {
+    at: nanos(x.at_ns),
+    ready: x.ready,
+    in_flight: x.in_flight,
+    window: x.window,
+    idle: x.idle_connections,
+    connections: x.connections,
+    permits: x.permits_free,
+    budget: bytes(x.budget_free),
+  });
   return (
     <section className="mb-6">
       <h2 className="mb-1 font-medium">{t("traces.samples.title")}</h2>
       <p className="text-muted-foreground mb-3 text-xs">
-        {t("traces.samples.description", { ready: low.ready, at: nanos(low.at_ns), count: low.permits_free, budget: bytes(low.budget_free) })}
+        {t("traces.samples.range", { ready: min.ready, at: nanos(min.at_ns), peak, count: min.permits_free, budget: bytes(min.budget_free) })}
       </p>
-      <div className="bg-card flex h-16 items-end gap-px overflow-hidden rounded-lg border p-1">
-        {samples.map((x) => (
-          <div
-            key={x.at_ns}
-            className="flex min-w-px flex-1 flex-col justify-end"
-            title={t("traces.samples.bar", {
-              at: nanos(x.at_ns),
-              ready: x.ready,
-              in_flight: x.in_flight,
-              window: x.window,
-              idle: x.idle_connections,
-              connections: x.connections,
-              permits: x.permits_free,
-              budget: bytes(x.budget_free),
-            })}
-          >
-            <div className="bg-primary/30" style={{ height: `${(x.in_flight / peak) * 100}%` }} />
-            <div className={cn(x.ready === 0 ? "bg-destructive" : "bg-primary")} style={{ height: `${Math.max(x.ready === 0 ? 4 : 0, (x.ready / peak) * 100)}%` }} />
+      <div aria-hidden className="bg-card rounded-lg border p-1">
+        <div data-testid="sample-plot" className="flex h-13.5 gap-px">
+          {bars.map((bar, i) => bar ? (
+            <div key={i} className="relative flex-1">
+              {bar.total > 0 && (
+                <div className="bg-primary/30 border-primary absolute inset-x-0 bottom-0 border-t-2" style={{ height: `${(bar.total / peak) * 100}%` }} />
+              )}
+              {bar.ready === 0 ? (
+                <div className="bg-destructive absolute inset-x-0 -bottom-1 h-0.5" />
+              ) : (
+                <div className="bg-primary absolute inset-x-0 bottom-0" style={{ height: `${(bar.ready / peak) * 100}%` }} />
+              )}
+              {i === bucket(x) && <div className="bg-foreground absolute inset-x-0 -top-1 h-0.5" />}
+            </div>
+          ) : <div key={i} className="flex-1" />)}
+        </div>
+        {gaps.count > 0 && (
+          <div data-testid="sample-gaps" className="mt-1.5 flex h-0.5 gap-px">
+            {unsampled.map((gap, i) => (
+              <div key={i} className="flex-1">{gap && <div className="bg-muted-foreground h-full" />}</div>
+            ))}
           </div>
-        ))}
+        )}
       </div>
+      {gaps.count > 0 && (
+        <p className="text-muted-foreground mt-2 text-xs">
+          {t("traces.samples.gaps", { count: gaps.count, longest: nanos(gaps.longest), at: nanos(gaps.at) })}
+        </p>
+      )}
+      {samples.length > 1 && (
+        <div className="mt-2 flex items-center gap-4">
+          <IconButton
+            label={t("traces.samples.previous")}
+            aria-disabled={!previous}
+            className="aria-disabled:*:opacity-50"
+            onClick={() => previous && setSelected(previous.at_ns)}
+          >
+            <ChevronLeft />
+          </IconButton>
+          <Slider
+            aria-label={t("traces.samples.title")}
+            aria-valuetext={detail}
+            value={[index]}
+            max={samples.length - 1}
+            onFocus={() => setSliding(true)}
+            onBlur={() => setSliding(false)}
+            onValueChange={([i]) => setSelected(samples[i!]!.at_ns)}
+          />
+          <IconButton
+            label={t("traces.samples.next")}
+            aria-disabled={!next}
+            className="aria-disabled:*:opacity-50"
+            onClick={() => next && setSelected(next.at_ns)}
+          >
+            <ChevronRight />
+          </IconButton>
+        </div>
+      )}
+      <p className="mt-2 text-xs tabular-nums" aria-live={sliding ? "off" : "polite"}>{detail}</p>
     </section>
   );
 }

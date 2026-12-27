@@ -1,5 +1,9 @@
 //! What a file name says about a file: archive volume, split part, or plain file.
 
+use std::sync::LazyLock;
+
+use regex::Regex;
+
 /// How a file takes part in an import.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Kind {
@@ -164,6 +168,20 @@ pub fn is_obfuscated(stem: &str) -> bool {
         || titled)
 }
 
+/// The numbers of the episode tag a file name has as a word of its own: `S01E02` and `1x02`
+/// give 1 and 2, `S01E02-E03` gives 1, 2 and 3.
+pub fn episode(name: &str) -> Option<Vec<u16>> {
+    static TAG: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?i)(?:^|[^\p{L}\p{N}])(s[0-9]{1,4}(?:[ ._-]{0,3}e[0-9]{1,4})+|[0-9]{1,2}x[0-9]{2,3})(?:v[0-9]+)?(?:$|[^\p{L}\p{N}])",
+        )
+        .expect("valid regex literal")
+    });
+    let tag = TAG.captures(name)?;
+    let numbers = tag[1].split(|c: char| !c.is_ascii_digit());
+    Some(numbers.filter_map(|n| n.parse().ok()).collect())
+}
+
 /// Bytes in a path component: 255 less room for ` (n)` and `.rclonelink`.
 pub const MAX_NAME: usize = 230;
 
@@ -229,12 +247,36 @@ pub fn password(file_name: &str) -> Option<&str> {
 
 /// `file_name` without directories and password.
 pub fn without_password(file_name: &str) -> String {
+    format!("{}.nzb", password_free_stem(file_name))
+}
+
+/// Archive password markers must be checked before discarding any part of a path.
+pub fn has_password_marker(value: &str) -> bool {
+    value.contains("{{") || value.contains("}}") || value.to_ascii_lowercase().contains("password=")
+}
+
+/// Only the original submission can tell us if a separator falls inside a
+/// password. In that case the last component may itself be a password fragment.
+pub(super) fn report_name(file_name: &str) -> Option<String> {
+    if let Some((parent, _)) = file_name.rsplit_once(['/', '\\'])
+        && has_password_marker(parent)
+    {
+        return None;
+    }
+    let stem = password_free_stem(file_name);
+    if has_password_marker(stem) {
+        return None;
+    }
+    sanitize(stem)
+}
+
+fn password_free_stem(file_name: &str) -> &str {
     let mut base = split_password(file_name).0;
     // A name can carry both markers; strip until none parses.
     loop {
         let next = split_password(base).0;
         if next == base {
-            return format!("{base}.nzb");
+            return base;
         }
         base = next;
     }
@@ -316,6 +358,23 @@ mod tests {
         assert_eq!(job_name("a.b - Password=s3cret.nzb"), "a.b");
         assert_eq!(password("a.b - Password=s3cret.nzb"), Some("s3cret"));
         assert_eq!(password("a.b{{}}.nzb"), None);
+        for path in [
+            r"dir{{tag}} suffix\batch{{placeholder-password}}.nzb",
+            r"dir Password=placeholder-dir\batch Password=placeholder-password.nzb",
+        ] {
+            assert_eq!(password(path), Some("placeholder-password"));
+            assert_eq!(job_name(path), "batch");
+            assert_eq!(report_name(path), None);
+        }
+        assert_eq!(report_name(r"batch{{placeholder\password}}.nzb"), None);
+        assert_eq!(
+            report_name("batch Password=placeholder/password{{2024}}.nzb"),
+            None
+        );
+        assert_eq!(
+            report_name("dir/batch{{2024}} - password=placeholder-password.nzb").as_deref(),
+            Some("batch")
+        );
         assert_eq!(without_password("dir/a.b{{pw}}.NZB"), "a.b.nzb");
         assert_eq!(without_password("a{{2024}} - password=x.nzb"), "a.nzb");
         assert_eq!(

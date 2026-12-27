@@ -149,7 +149,7 @@ components:
   button-secondary: { backgroundColor: "{colors.secondary}", textColor: "{colors.secondary-foreground}", typography: "{typography.button}", rounded: "{rounded.lg}", height: 32px }
   button-ghost: { textColor: "{colors.foreground}", typography: "{typography.button}", rounded: "{rounded.lg}" }
   button-ghost-hover: { backgroundColor: "{colors.muted}", textColor: "{colors.foreground}" }
-  button-destructive: { textColor: "{colors.destructive}", typography: "{typography.button}", rounded: "{rounded.lg}", height: 32px }
+  button-destructive: { textColor: "{colors.foreground}", typography: "{typography.button}", rounded: "{rounded.lg}", height: 32px }
   button-link: { textColor: "{colors.primary}", typography: "{typography.button}" }
   button-sm: { typography: "{typography.button-sm}", rounded: "{rounded.lg}", height: 28px, padding: 0 10px }
   button-icon-sm: { rounded: "{rounded.lg}", size: 28px }
@@ -262,7 +262,8 @@ The palette is the one already implemented in the app; keep it. It comes from th
 | Text | `foreground` | Primary text |
 | Secondary text | `muted-foreground` | Descriptions, hints, metadata, table heads, placeholders, inactive nav, icons |
 | Divider | `border` | Every 1px divider (`border`, `border-b`, `divide-y` default to it) |
-| Control outline | `input` | Inputs, selects, tag inputs, outline toggles, switch off-track |
+| Field outline | `muted-foreground/80` | Inputs, textareas, selects, tag inputs and unchecked checkboxes |
+| Control detail | `input` | Outline toggles, switch off-track, dark field fills |
 | Accent | `primary` | Main action, links, selection, in-progress state, health checks series |
 | Focus | `ring` | Focus rings (`border-ring` with `ring-ring/50`; the base `outline-ring`) |
 | Status | `success`, `warning`, `destructive`; `success-text`, `warning-text` | Healthy or completed; degraded or needs a look; failed, blocking or destructive. The `-text` pair is for status-colored text |
@@ -359,7 +360,7 @@ Supabase docs and examples use their own class names. Translate them:
 | `text-foreground` | `text-foreground` |
 | `text-foreground-light`, `-lighter`, `-muted` | `text-muted-foreground` (there is no third text tier) |
 | `border-default`, `border-muted`, `border-secondary` | `border-border` |
-| `border-strong`, `border-control` | `border-input` |
+| `border-strong`, `border-control` | `border-muted-foreground/80` for fields |
 | `brand`, `primary`, `primary-solid`, `primary-bright` | `primary` |
 | `ring-ring`, `focus-ring` | `ring-ring/50` (built into primitives) |
 | `--chart-1` … `--chart-8` | The series colors and data palettes (Data palettes) |
@@ -432,7 +433,7 @@ Pick the width by content, not by page type (Supabase).
 
 - Grid `md:grid-cols-[12rem_1fr] md:gap-10`; 24px gap when stacked.
 - Side nav: groups (Platform, Automation, System) with meta-label headings (`px-2 pb-1`) and 20px between groups; items `h-8 rounded-md px-2`, active `bg-accent text-accent-foreground font-medium`, inactive `text-muted-foreground hover:bg-accent/60 hover:text-foreground`. Below `md` it becomes a full-width `Select` with the same groups.
-- Each category renders a `Section`: header (`section-title` and description, `border-b pb-5 mb-6`), then its groups (`space-y-6`). A group is a `SettingsPanel`: an optional meta-label title, then a `bg-card` bordered panel with one field per row, rows split by 1px dividers and padded 16px. Short controls (inputs, selects, sliders) sit beside their label (`Field layout="row"`); long ones (lists, tag inputs, option cards, paths with previews) sit below it. Forms › Saving covers the save bar.
+- Each category renders a `Section`: header (`section-title` and description, `border-b pb-5 mb-6`), then its groups (`space-y-6`). A group is a `SettingsPanel`: an optional meta-label title, then a `bg-card` bordered panel with one field per row, rows split by 1px dividers and padded 16px. Selects with long choices such as the unowned file action use the full width and wrap the selected text. Short controls (inputs, selects, sliders) sit beside their label (`Field layout="row"`); long ones (lists, tag inputs, option cards, paths with previews) sit below it. Forms › Saving covers the save bar.
 - The parent stays compact (Supabase): the page header says "Settings" in one line; each category carries its own descriptive header.
 
 ### Where actions go
@@ -543,7 +544,7 @@ Reuse these before writing new markup; a second hand-rolled copy of an existing 
 | `outline` | `default` | The workhorse: other page actions, toolbar buttons, Cancel, Discard |
 | `ghost` | `text` | Row and panel icon actions, tertiary actions, menu triggers |
 | `secondary` | — | A toolbar toggle that is on (Filters open) |
-| `destructive` | `danger` | The confirm button of a destructive dialog; triggers stay `ghost` or `outline` |
+| `destructive` | `danger` | The confirm button of a destructive dialog uses `text-foreground`, a `destructive` border and a 10% destructive fill (20% on hover). Triggers stay `ghost` or `outline` |
 | `link` | `link` | Inline actions in running text |
 
 | Size | Height | Use |
@@ -566,7 +567,7 @@ Reuse these before writing new markup; a second hand-rolled copy of an existing 
 
 ### Text inputs and selects
 
-- `Input`: 32px, `rounded-lg`, `border-input`, transparent in light and `bg-input/30` in dark; 16px text below `md` so iOS doesn't zoom, 14px above. Focus `border-ring ring-3 ring-ring/50`; `aria-invalid` turns border and ring destructive.
+- `Input`: 32px, `rounded-lg`, `border-muted-foreground/80`, transparent in light and `bg-input/30` in dark; 16px text below `md` so iOS doesn't zoom, 14px above. Focus `border-ring ring-3 ring-ring/50`; `aria-invalid` turns border and ring destructive.
 - `Select`: same height and outline; the list is a `popover`; long lists group with `SelectGroup` and `SelectLabel`; filter selects start with an "Any …" option.
 - Search: `Search` icon inside on the left (`absolute left-2.5 size-4 text-muted-foreground`), input `pl-8`, a short placeholder naming the target ("Search file names", "Filter"), and an `aria-label` when there is no visible label.
 - Placeholders show an example value (`news.example.com`, `/media/tv`, `172.18.0.0/16`), never the label or an instruction.
@@ -581,11 +582,11 @@ Reuse these before writing new markup; a second hand-rolled copy of an existing 
 | One of 2–3 options that need a sentence each | `OptionCards` (Radix `RadioGroup`) |
 | A choice that runs a preview or conversion | Action cards, not a radio: the current option is a static card marked `Current`, each other is a button card ("Switch to …") |
 | One of many, or long labels | `Select` |
-| A value on a stepped scale | `Slider` with the value shown in the label row |
+| A value on a stepped scale | `Slider` with the value shown in the label row. For units or nonlinear steps, give the thumb the same formatted `aria-valuetext` |
 | A few free-form tokens | `TagInput` chips |
 
 - Segmented control (Supabase Toggle Group › Segmented): never empty (ignore deselection), filters get an explicit "All", `aria-label` names the axis. One look app-wide: `variant="outline"`, selected item `bg-primary/15 text-primary`. Swapping whole panels is navigation or tabs; persisted settings use a switch or option cards.
-- Option cards: `bg-card rounded-lg border p-3 text-left`, title `font-medium`, blurb `text-xs text-muted-foreground`, selected `border-primary ring-1 ring-primary`, hover `bg-accent/60`. One Tab stop with arrow keys between options (Accessibility).
+- Option cards: `bg-card rounded-lg border p-3 text-left`, title `font-medium`, blurb `text-xs text-muted-foreground`, selected `border-primary ring-1 ring-primary`, hover `bg-accent/60`. Use three columns when the group has at least 36rem available. Otherwise stack the cards. Wrap a badge below the title when space is tight. One Tab stop with arrow keys between options (Accessibility).
 - `Switch`: the off track (`input`) is 1.4:1 on a light card, so the off thumb carries the 3:1: `muted-foreground` in light, `foreground` in dark. `Slider`: a `muted` track with an inset `ring-muted-foreground/80` (3:1 on cards in both themes) that the `primary` range covers.
 
 ### Panels and cards
@@ -704,6 +705,7 @@ The signature control of the Providers settings (`AGENTS.md`: cascade routing is
 - **Label**: `Label htmlFor` the control's `id`; a noun phrase naming the field ("Default category"), not an instruction.
 - **Description**: `text-xs text-muted-foreground`; constraints or effects in the present tense ("Created if missing."); one or two short sentences, longer explanations in an `InfoTip`.
 - **Error**: under the control in `text-xs text-destructive`, linked with `aria-describedby`; the control gets `aria-invalid`. Native constraints (`required`, `pattern`, `min`, `type`) catch the basics; server errors about a field go to that field.
+- **Number**: a cleared field stays empty and counts as unsaved; it is never read as 0 (`NumberInput`).
 - **Locked**: a value set by an environment variable renders disabled with a `Set by environment` outline badge after the label, the visible reason for the disabled control.
 
 **Layout** (Supabase picks the layout by available width)
@@ -716,7 +718,7 @@ The signature control of the Providers settings (`AGENTS.md`: cascade routing is
 
 **Grouping**
 
-- Related fields form a group: a bordered panel whose fields are rows split by 1px dividers (`SettingsPanel`; Supabase: one `CardContent` per field in a `Card`), or a meta-label heading followed by its fields.
+- Related fields form a group: a bordered panel whose fields are rows split by 1px dividers (`SettingsPanel`; Supabase: one `CardContent` per field in a `Card`), or a meta-label heading followed by its fields. Download client shows its two credentials in separate visible panels, so people can compare their permissions before copying a key.
 - Optional and advanced fields sit behind a collapsible "Advanced settings" trigger in the meta-label style (`AdvancedSettings`; Supabase `CollapsibleCardSection`). In sheets, `FieldGroup` gives each group a meta-label heading.
 
 **Saving**
@@ -724,8 +726,8 @@ The signature control of the Providers settings (`AGENTS.md`: cascade routing is
 - Save stays disabled until something changed; Discard appears only when there is something to discard.
 - A settings category is one `<form id="settings">`. Its actions live in a sticky save bar at the bottom of the page that submits through `form="settings"` (Supabase: use a form ID when the submit button is outside the form). This replaces Supabase's per-card footer because a category saves as a whole. The bar shows while the form is dirty or the last save failed: the state on the left ("You have unsaved changes." or the save error, which also shows under the field it names through the error's `path`), then `Discard` (outline) and `Save changes` (primary).
 - Pending: the submit button disables and shows a spinner; slow saves read "Saving changes…".
-- Success: a short toast ("Settings saved"); the bar goes away.
-- Failure: shown beside the actions with `role="alert"`, edits kept; never only a toast. Field errors stay on their fields.
+- Success: a short toast ("Settings saved"); the bar goes away, unless the user edited the form while the save ran. Those edits stay unsaved, and the toast shows at the top right so it does not cover the bar.
+- Failure: shown beside the actions with `role="alert"`, edits kept; never only a toast. Field errors stay on their fields. The server may have stored the change before it failed, so the page reads the settings again and compares the edits with those. While it cannot tell, Save and Discard stay enabled. When nothing is left to save, Discard still dismisses the error. Maintenance jobs that use the settings wait until a read succeeds, also after Discard or after leaving the page and coming back.
 - Leaving a dirty form asks first: in-app navigation through a blocker dialog, closing the tab through `beforeunload`. Use the discard copy below.
 - Changes with side effects (converting library files, restarting) are not part of the draft. They run through their own preview or confirmation and wait until other unsaved changes are saved or discarded ("Save or discard your other changes first").
 - Settings that need a restart say so in their hint, and a page banner offers the restart once saved.
@@ -735,6 +737,8 @@ The signature control of the Providers settings (`AGENTS.md`: cascade routing is
 - Up to about five fields fit a `Dialog`. Longer forms, multi-section editors and detail views belong in a sheet from the right (`EditorSheet`, full width on phones; Supabase Modality). Its body scrolls between a fixed header and a footer with Cancel and the submit button; a save error sits just above the footer, so it stays in view.
 - Enter submits; the primary button is last in the footer; a submission error renders inside the dialog above the footer.
 - Dirty dismissal (Supabase): Escape, overlay click, the close button and Cancel all pass one guard. A clean form closes; a dirty one asks "Discard changes?" with "Keep editing" and "Discard changes". Cancel never discards silently.
+- While a save runs, its fields are disabled, because the sheet closes when it succeeds. A rejected save keeps the draft and gives focus back to the control that had it. A failed refresh keeps the draft too, and its error shows in the sheet, which covers the page.
+- The provider and Arr editors remember the entry they opened on. If that entry changes or goes away meanwhile, its fields are disabled, a `role="alert"` line above the footer says so, and only Close is left (`EditorSheet stale`): a draft never overwrites another change. Focus moves to Close when it was in a field. A change to other settings keeps the draft editable. The notification editor locks on any settings change.
 
 **Repeated values** (Supabase field arrays)
 
@@ -851,6 +855,7 @@ Modals interrupt, so use them sparingly: to confirm, to collect input an action 
 - Header metrics summarize the whole window in the plot's unit (Supabase `ChartMetric`) and stay put when a series is hidden. Per-series totals sit in the legend above the plot, which also toggles the series.
 - A problem count beside a plot in another unit (errors beside bandwidth) draws in its own lane under the plot, on its own scale, never on the plot's scale.
 - The bucket still filling draws at half opacity; its rates cover the time it has run, and its tooltip says "so far".
+- Read-ahead traces group samples into at most 96 time intervals of at least two seconds each. Leave intervals without samples blank. When samples are more than 2 s apart, a `muted-foreground` lane under the plot marks every interval the gap touches, and a caption gives the number of gaps and the longest one. A gap means read-ahead was not observed: never draw it as a stall or as zero ready segments. Solid bars show minimum ready segments and the top edge of the tinted bar marks peak total segments. Keep zero markers below the bars and selection above them. Start at the lowest ready count. The slider and step buttons expose every original sample as text.
 - A window draws at most about 120 bars, so bars stay at least 2 px wide on a phone: all-time history switches from days to weeks past 120 days.
 - Series and category colors follow Colors › Data palettes; a series keeps its color on every chart (Supabase).
 - Status colors only for series that measure a problem (errors, stalls, missing articles, outages), never for neutral metrics; amber on a neutral metric reads as a problem (Supabase).
@@ -891,18 +896,20 @@ The optional API browser at `/api/v1/docs` is Scalar's own page, not part of thi
 
 - File details keep **Check availability**, **Repair with PAR2** and **Repair via Arr** as separate actions. Availability explains STAT requests and bounded body spot checks; never imply full byte integrity. Repair explains that full source sets may be read.
 - Queued work is pending, not success. Show its state and reason, decoded provider bytes, saved bytes, verified scope and duration. Announce updates in a polite status region; keep focus in place.
-- Reconstruction also shows completed provider reads and missing results, so missing articles remain visible progress when no body bytes arrive. Counts include repeated reads and cached misses; they are not a completion percentage or unique-article total.
+- Reconstruction shows completed read requests and misses separately, even when no body bytes arrive. An `InfoTip` explains that the request count includes repeat reads, failed reads and cached misses, and that one request can try several providers. Show decoded provider bytes separately. Never use request counts to infer a completion percentage or a unique article count.
 - Disable duplicate requests while pending. Offer cancellation with an accurate “Cancellation requested” response; accepted publication may still finish.
-- PAR2 status lives in Health, not Overview. Health lists pending jobs and the latest twenty results, with saved repair storage use. Each job identifies its file or source set, phase/reason, attempts, retry time, live provider/saved bytes and elapsed time. Allow cancellation from this list. Poll while a job or its FUSE refresh is pending. A saved repair waiting for refresh cannot be cancelled or requested again from the file actions. When repair cleanup pauses to protect an unreadable rollback database, show a warning `Alert` (`TriangleAlert` in `text-warning-text`) naming the affected saved database path, the server reason in `font-mono text-xs` (`lang="en"`), and how to resolve it without automatic deletion, linking to Settings → Database or Settings → Backups only when that screen manages the copy. Hide the list when the experiment is disabled and no jobs, cleanup pause or repair bucket data exist; otherwise link to Settings → Experiments to enable it.
+- PAR2 status lives in Health, not Overview. Health lists pending jobs and the latest twenty results, with saved repair storage use. Each job identifies its file or source set, live phase while it runs, saved reason (labeled as the previous attempt while the job runs; a pending FUSE refresh is still shown as current), attempts, retry time, live provider/saved bytes and elapsed time. Allow cancellation from this list. Poll while a job or its FUSE refresh is pending. A saved repair waiting for refresh cannot be cancelled or requested again from the file actions. When repair cleanup pauses to protect an unreadable rollback database, show a warning `Alert` (`TriangleAlert` in `text-warning-text`) naming the affected saved database path, the server reason in `font-mono text-xs` (`lang="en"`), and how to resolve it without automatic deletion, linking to Settings → Database or Settings → Backups only when that screen manages the copy. Hide the list when PAR2 repair is off and no jobs, cleanup pause or repair bucket data exist; otherwise link to Settings → Health monitoring to turn it on.
 - File details show the saved repairs the file reads now, from the local catalog, apart from the job lines: a past job is never coverage. Count repaired articles on disk only, on disk and in the bucket, only in the bucket and only at an earlier bucket, then failed copies, articles whose mapping is unknown and current problems (`TriangleAlert` sentences that wrap). Saved PAR2 sets list their index state and recovery packets against the target, apart from what the file depends on. Without bucket data or saved sets, say only how many repaired articles are saved on disk. Never imply that saved repairs make the file readable or repairable.
 - Health shows a repair bucket panel only while a bucket is bound or references to one remain. Its `Status` is the live connection from `GET /api/v1/health/par2/bucket`, not the saved mode: experiment off, access off, not connected, reconnect needed, connecting, uploads on, uploads paused, write test needed (reads work, uploads cannot resume until a test of the saved settings), unavailable (with the reason, in the catalog's words) and settings point elsewhere. Each state that needs a step names it in a muted line. Repaired articles kept only in a bucket that cannot be read now come first; a connecting or unknown state makes no such claim. **Pause uploads** and **Resume uploads** are `outline` `sm` buttons shown only while connected; a failure shows below them with `role="alert"`. Label the counts as referenced storage (the provider may bill more): objects and decimal bytes per kind, pending uploads, failed copies, bucket-only articles with the NZB sources they come from (never “files”), references left at an earlier bucket and the last check. Never show an endpoint, key or identifier.
 - The bucket status is one query (`['par2', 'bucket']`) for every view. It refreshes every 30 seconds while reads can change the counters, including when uploads are paused. It refreshes more often while connecting, while unavailable, while uploads run and some wait, or while a detach runs. During uploads the PAR2 overview refreshes too, even with PAR2 repair off. Polling stops when the experiment or access is off.
 - Settings › Health offers **Detach bucket** (`outline` `sm`, below the bucket's state) while a destination is bound, connected or not. Its `Dialog` first rereads the estimate, the repair storage use and the normal repair storage size, and keeps the confirm disabled until they arrive: how many repaired articles come back, the bytes they download, the local size they add and what repair storage grows to, that uploads, eviction and recovery collection pause, and the saved PAR2 indexes and recovery packets that stay in the bucket. Past the normal size a checkbox must consent before the UI sends `expand_repairs`; an unknown current size offers the checkbox without assuming the repairs fit. A refusal (409) shows inside the dialog, which rereads the counts before a retry. The running detach, its stop (warning `Alert` with the server reason in `lang="en"` and **Detach again**) and its end come from the bucket status, so they survive a reload; Health hides **Resume uploads** while it runs. After the end, bucket storage still reads as on in the saved settings. Only a detach this tab started, on a page without unsaved changes, saves `par2_bucket.enabled = false` by itself; otherwise **Turn off bucket storage** does, disabled while the page has unsaved changes and replaced by a note when an environment variable sets it. A visit never writes, and nothing rebinds without a new test and save.
 - Stats ends with a repair bucket card, apart from the provider tables and the time window: complete object downloads (checks included), acknowledged uploads, the last success since this connection started, uploads waiting, then the referenced storage by kind and the bucket-only articles. It is hidden while the experiment is off or no bucket was ever bound.
 - A backup restore that writes more repair files than the normal repair storage first asks to expand it (`ConfirmDialog` with the size, the excess and the normal size), then for the typed word; only then does the UI send `expand_repairs`. An unknown repair size never consents: the restore dialog says to verify first, and a failed restore of that backup offers Verify backup.
+- For a running repair, show the current step’s count for this PAR2 set ("12 of 27 slices checked") before the job totals. Show it only while the unit and total are known. Clear it when the step changes. The job bar stays indeterminate. Health announces a change of step and stays silent on count updates.
+- Once every slice is checked, a running repair also shows its assessment of this PAR2 set. It lists the affected slices, the independent recovery rows selected and the estimated source data left to process in decimal bytes. Leave the row count out while the step count already shows it, or when no slice is affected. Say that an unknown estimate is unknown and never show it as `0 B`, which is a known value. Affected slices are not damaged articles or confirmed missing bytes, and the estimate is not provider traffic. The assessment clears with its step. Health does not announce assessment updates.
 - PAR2 limits are policy, not settings, and there is no library-wide scan; scheduled health checks cover the library.
 - **Fetch recovery data** is a Maintenance job card like the others, shown only while the server lists the job. Its download budget per run (decimal MB) sits in the card and stays editable whatever the job's availability; the server's `unavailable_reason` names missing prerequisites. Only an explicit **Dry run** makes an estimate: **Run now** and turning on **Run daily** wait until a report carries one, and their confirmations show it (with its age), sizes left unknown, the budget, provider and bucket costs, and that saved data cannot guarantee a later repair. Never call the job a repair. Reports say what was saved, downloaded and skipped (a skip is not a failed import), and that a stopped run keeps its partial results; there is no file list or review.
-- Reuse existing outline buttons, confirmation dialogs and settings experiments. Actions and status rows wrap on mobile. Keep unknown per-job progress indeterminate; do not invent a percentage.
+- Reuse existing outline buttons, confirmation dialogs and settings switches. Actions and status rows wrap on mobile. Keep unknown per-job progress indeterminate; do not invent a percentage.
 
 ### Updates
 
@@ -1010,8 +1017,8 @@ English is the source. Its text lives in one catalog, `ui/src/locales/en/transla
 **Checks**
 
 - `tsc` (part of `npm run build`) fails on a key that is not in the English catalog.
-- `npm run i18n` runs in CI after the build and writes nothing. `i18next-cli extract --ci --dry-run` fails when code uses a key the catalog lacks, when the catalog holds a key no code uses, and when the keys are not sorted. `i18next-cli lint` fails on text outside the catalog in the converted files, and on a `t()` call whose values do not match the placeholders. Text that is right as it is (the product name, a technical placeholder) takes the comment `i18next-instrument-ignore-next-line`, with the reason.
-- `npx i18next-cli extract` without the flags sorts the catalog and removes unused keys. It also adds a key the catalog lacks, with the ID as its text, so read its diff.
+- `npm run i18n` runs in CI after the build and writes nothing. `i18next-cli extract --ci --dry-run` fails when code uses a key the catalog lacks, when the catalog holds a key no code uses, and when the keys are not sorted. `i18next-cli lint` fails on text outside the catalog in the converted files, and on a `t()` call whose values do not match the placeholders. Text that is right as it is (the product name, a technical placeholder) takes the comment `i18next-instrument-ignore-next-line`, with the reason. `ui/tests/catalog.test.ts` fails when an English text is its own message ID, with or without the plural suffix.
+- `npx i18next-cli extract` without the flags sorts the catalog and removes unused keys. It also adds a key the catalog lacks, with the ID as its text; `npm run i18n` fails until you write the English text.
 - To see what is not converted, run `localStorage.setItem("language", "cimode")` in the browser console and reload. Converted text shows its ID; text that still reads English is not converted, or comes from the server. `localStorage.removeItem("language")` undoes it.
 
 ## Accessibility
@@ -1025,6 +1032,7 @@ Before shipping: every interactive element is keyboard-focusable; unavailable ac
 - Native elements first (`button`, `a href`, inputs). `tabIndex={0}` only on custom interactive elements, with Enter and Space handlers.
 - One focus style, tinted by `ring`: controls use the primitives' `focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50`; everything else inherits the base layer's `:focus-visible` outline (2px full-strength `ring`, 2px offset). `ring-ring/50` alone is 2.2:1, so a custom ring also needs `border-ring` or the base outline. Variants never change the focus color.
 - `:focus-visible`, not `:focus`. Never `outline-none` or `outline-hidden` without a visible replacement.
+- Option cards and slider thumbs keep the base focus outline so selection never masks focus. Destructive buttons also use this outline.
 - Interactive table rows use an inset outline (`focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring`), never `ring-*`: box-shadow doesn't reliably paint on `<tr>`, notably in Safari.
 - Don't animate focus indicators; prefer `transition-colors` to `transition-all` on custom focusable elements.
 - Everything the mouse can do, the keyboard can: drag and drop has keyboard sensors; row links honor Ctrl and Cmd-click.
@@ -1045,7 +1053,7 @@ Before shipping: every interactive element is keyboard-focusable; unavailable ac
 - Meaningful standalone icons get `aria-label`, decorative ones `aria-hidden`; never hide a focusable element.
 - Icon-only buttons and columns without a visible head get an `aria-label` or `sr-only` text.
 - A control with visible text and an `aria-label` keeps the visible text, whole and in the same order, inside that name (WCAG 2.5.3); voice control goes by what is on screen. `aria-hidden` text still counts as visible, so a decorative glyph such as the avatar initial is CSS content (`before:content-[attr(…)]`). Where the name only adds words, prefer no `aria-label` and add them as `sr-only` text.
-- Visual-only values need a text equivalent: counters `sr-only` text, progress bars `role="progressbar"` with `aria-valuenow`, charts the same numbers as text nearby.
+- Visual-only values need a text equivalent: counters `sr-only` text, progress bars `role="progressbar"` with an accessible name and `aria-valuenow` when determinate, charts the same numbers as text nearby.
 - Errors that appear after an action use `role="alert"` (a `destructive` `Alert` already does).
 - A test result that succeeds (Test connection, Test proxy, Send test message) appears inside an always-mounted `role="status"` element, so it is announced; its failure uses `role="alert"`.
 - `Field` links its hint and error to the control inside it (`aria-describedby`, `aria-invalid`) through `FieldContext`; `Input`, `SelectTrigger`, `Switch` and `Slider` read it.
@@ -1054,7 +1062,7 @@ Before shipping: every interactive element is keyboard-focusable; unavailable ac
 
 - 4.5:1 for text; 3:1 for large text, icons, control borders, focus rings and chart marks (Colors › Contrast).
 - Sizes in rem; the layout holds at 200% zoom; no fixed-height boxes that clip text.
-- Motion stays short (the primitives' 100ms fades and zooms); wrap anything larger in `motion-safe:`. Spinners only for pending work.
+- Motion stays short (the primitives' 100ms fades and zooms); wrap anything larger in `motion-safe:`. Sheets use a 200ms slide and fade, reduced to a 100ms fade when the user prefers reduced motion. Spinners only for pending work.
 
 **Touch targets**
 

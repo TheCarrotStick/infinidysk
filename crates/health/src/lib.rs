@@ -141,7 +141,7 @@ pub enum CategoryMatch {
 
 type CategoryOwner = Box<dyn Fn(&Arr, &str) -> CategoryMatch + Send + Sync>;
 /// Told when a file starts or stops needing action; see [`Health::with_action_observer`].
-type ActionObserver = Box<dyn Fn(ItemId, bool) + Send + Sync>;
+type ActionObserver = Box<dyn Fn(&Item, bool) + Send + Sync>;
 
 pub struct Health {
     category_owner: CategoryOwner,
@@ -286,7 +286,8 @@ impl Health {
         self
     }
 
-    /// Calls `observer` after a committed health step moves a file into `action_needed`
+    /// Calls `observer` with the file and whether action is needed
+    /// after a committed health step moves a file into `action_needed`
     /// (`true`), or after a check finds a file that needed action healthy or degraded
     /// (`false`). A step that leaves the state as it was, a superseded or deleted file, a
     /// user's recheck or repair request and a scheduled replacement call nothing. It runs
@@ -294,7 +295,7 @@ impl Health {
     #[must_use]
     pub fn with_action_observer(
         mut self,
-        observer: impl Fn(ItemId, bool) + Send + Sync + 'static,
+        observer: impl Fn(&Item, bool) + Send + Sync + 'static,
     ) -> Self {
         self.action_observer = Some(Box::new(observer));
         self

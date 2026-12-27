@@ -6,8 +6,10 @@ use std::sync::Arc;
 use anyhow::{Context as _, Result};
 use infinidysk_core::PatchId;
 use infinidysk_db::Db;
+use infinidysk_nntp::patch;
 use infinidysk_vfs::Vfs;
 use serde::Serialize;
+use tokio::sync::OwnedSemaphorePermit;
 use tokio_util::sync::CancellationToken;
 use utoipa::ToSchema;
 
@@ -199,6 +201,7 @@ impl Repairs {
 
     /// Embeds the local or previously embedded bytes of every repair in `snapshot`. Leaves
     /// repairs with a confirmed bucket copy for [`Self::embed_remote`] and drops the rest.
+    /// If the store itself cannot open, a repair with no other copy fails the backup.
     async fn embed_local(
         self: &Arc<Self>,
         snapshot: &Db,
@@ -216,13 +219,14 @@ impl Repairs {
                 after = Some(patch.id);
                 let repairs = Arc::clone(self);
                 // A backup is not a client read, so it keeps the eviction order.
-                let (patch, data) = tokio::task::spawn_blocking(move || {
+                let (patch, opened, data) = tokio::task::spawn_blocking(move || {
                     // A store that cannot open is a failed read; an embedded copy may remain.
-                    let data = repairs
-                        .store(u64::MAX)
+                    let store = repairs.store(u64::MAX);
+                    let opened = store.is_ok();
+                    let data = store
                         .and_then(|store| store.read_untouched(&patch))
                         .map(|body| body.data);
-                    (patch, data)
+                    (patch, opened, data)
                 })
                 .await?;
                 let error = match data {
@@ -251,6 +255,16 @@ impl Repairs {
                 });
                 if remote {
                     continue;
+                }
+                // Nothing shows that this repair is damaged. Publishing without it could
+                // prune the last backup that has it.
+                if !opened {
+                    anyhow::bail!(
+                        "the repair folder {} cannot be opened: {:#}. Check its owner and \
+                         permissions, then back up again",
+                        self.path.display(),
+                        anyhow::Error::from(error)
+                    );
                 }
                 // A restore has no live store, so the backup drops the reference
                 // as eviction would, and its files are checked again after restore.
@@ -331,7 +345,7 @@ impl Repairs {
     /// Keep the union across cutover and restore. An undo copy can still
     /// exist after switching to PostgreSQL. A failed rename can also leave
     /// the original SQLite file beside the cutover copy.
-    /// `None` means no saved database. Even an empty catalog changes staging.
+    /// `None` means no saved database. Even an empty catalog blocks idle bucket eviction.
     pub(super) async fn rollback_patches(
         &self,
         cancel: &CancellationToken,
@@ -443,6 +457,30 @@ impl Repairs {
         Ok(())
     }
 
+    /// Staging and cleanup hold the lifecycle lock through unlink. Recheck the live
+    /// catalog and drain readers that could still hold a now-unreferenced descriptor.
+    pub(super) async fn guard_unused_patch(
+        &self,
+        id: PatchId,
+        cancel: &CancellationToken,
+    ) -> Result<Option<OwnedSemaphorePermit>, patch::Error> {
+        let owner = self
+            .db
+            .patch_nzb(id)
+            .await
+            .map_err(|_| patch::Error::Integrity("repair references cannot be read"))?;
+        if owner.is_some() {
+            return Ok(None);
+        }
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => Err(patch::Error::Cancelled),
+            readers = Arc::clone(&self.readers)
+                .acquire_many_owned(u32::try_from(READERS).expect("32 readers fit u32")) =>
+                readers.map(Some).map_err(|_| patch::Error::Recovery),
+        }
+    }
+
     pub async fn cleanup(self: &Arc<Self>, vfs: &Vfs, cancel: &CancellationToken) -> Result<u64> {
         let lifecycle = tokio::select! {
             lifecycle = Arc::clone(&self.lifecycle).lock_owned() => lifecycle,
@@ -501,24 +539,7 @@ impl Repairs {
                     if retained.binary_search(&id).is_ok() {
                         return Ok(None);
                     }
-                    runtime.block_on(async {
-                        use infinidysk_nntp::patch::Error;
-                        let source =
-                            repairs.db.patch_nzb(id).await.map_err(|_| {
-                                Error::Integrity("repair references cannot be read")
-                            })?;
-                        if source.is_some() {
-                            return Ok(None);
-                        }
-                        // A lookup may already hold a descriptor whose SQL owner was just deleted.
-                        // Shutdown must not wait for that reader; the file stays for a later pass.
-                        tokio::select! {
-                            readers = Arc::clone(&repairs.readers)
-                                .acquire_many_owned(u32::try_from(READERS).expect("32 readers fit u32")) =>
-                                readers.map(Some).map_err(|_| Error::Recovery),
-                            () = stopped.cancelled() => Err(Error::Cancelled),
-                        }
-                    })
+                    runtime.block_on(repairs.guard_unused_patch(id, &stopped))
                 },
                 || stopped.is_cancelled(),
             )

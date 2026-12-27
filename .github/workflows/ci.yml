@@ -69,7 +69,7 @@ jobs:
           re_deps='^((.*/)?Cargo\.toml$|Cargo\.lock$|deny\.toml$|\.cargo/|\.github/workflows/ci\.yml$)'
           re_ui='^(ui/|\.github/workflows/ci\.yml$)'
           re_charts='^(charts/|crates/(infinidysk|db|core|nntp|webdav)/|providers/|\.github/scripts/(test-helm\.py|requirements\.txt)$|\.github/workflows/ci\.yml$)'
-          re_scripts='^(\.github/scripts/|release-keys/|\.github/workflows/ci\.yml$)'
+          re_scripts='^(\.github/scripts/|release-keys/|\.github/VOUCHED\.td$|\.github/workflows/(ci|contribution-labels)\.yml$)'
           re_docker='^(Dockerfile$|\.dockerignore$)'
           re_fuzz='^(fuzz/|crates/(archive|nntp|par2|queue|core|testkit)/|vendor/|Cargo\.toml$|Cargo\.lock$|\.gitattributes$|\.github/workflows/(ci|fuzz)\.yml$)'
 
@@ -296,7 +296,7 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install
-      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+      - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
         with:
           tool: cargo-deny
       # A new advisory arrives without a commit of ours; advisories.yml checks those.
@@ -319,8 +319,7 @@ jobs:
       - run: npm ci && npm run build && npm test && npm run i18n
         working-directory: ui
 
-  # Browser tests of the admin UI against the real server. Not in `ci-gate` yet: the job joins
-  # it after 20 green runs in a row on main.
+  # Browser tests of the admin UI against the real server.
   e2e:
     needs: changes
     if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.ui == 'true'
@@ -402,6 +401,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - run: node --test .github/scripts/contribution-labels.test.cjs
       - run: bash .github/scripts/test-post-discord-messages.sh
       - run: bash .github/scripts/test-release-summary.sh
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends minisign
@@ -462,6 +462,26 @@ jobs:
             exit 1
           fi
           echo "linux-x64: no test hook in the binary"
+      # Last, and only when the real UI was built: the binary must serve the UI it embeds.
+      - name: Install the browser for the smoke test
+        if: github.event_name == 'push' || needs.changes.outputs.ui == 'true'
+        run: npx playwright install --with-deps --only-shell chromium
+        working-directory: ui
+      - name: Smoke-test the embedded UI
+        if: github.event_name == 'push' || needs.changes.outputs.ui == 'true'
+        run: |
+          set -euo pipefail
+          # Take the build output away: the page must come from the binary itself.
+          mv dist "$RUNNER_TEMP/ui-dist"
+          npx playwright test -c playwright.release.config.ts
+        working-directory: ui
+      - name: Upload the smoke test report
+        if: failure() && (github.event_name == 'push' || needs.changes.outputs.ui == 'true')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-smoke-report
+          path: ui/playwright-report
+          retention-days: 7
 
   docker:
     needs: changes
@@ -499,7 +519,7 @@ jobs:
           fi
           echo "RUSTUP_TOOLCHAIN=$channel" >> "$GITHUB_ENV"
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt
-      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+      - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
         with:
           tool: cargo-fuzz
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -540,7 +560,7 @@ jobs:
   ci-gate:
     name: CI gate
     if: always()
-    needs: [changes, fmt, clippy, tokio-console, test-linux, test-linux-arm64, macos-check, test-macos, loom, deny, ui, helm, scripts, release-check, docker, fuzz-build]
+    needs: [changes, fmt, clippy, tokio-console, test-linux, test-linux-arm64, macos-check, test-macos, loom, deny, ui, e2e, helm, scripts, release-check, docker, fuzz-build]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

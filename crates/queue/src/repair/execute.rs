@@ -1,6 +1,7 @@
 //! Bounded streaming passes over complete protected sources; never uses playback filler.
 
 use std::collections::{BTreeSet, VecDeque};
+use std::ops::Range;
 use std::sync::{Arc, LazyLock};
 
 use infinidysk_core::{
@@ -15,7 +16,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::archive::{self, ArchivedRecovery, Capture, Captured};
 use super::{
-    Budget, Context, Error, Layout, Limits, VerifiedSource, read_recovery, resolve_budget,
+    Budget, Context, Damage, Error, Layout, Limits, Loss, Pass, Phase, PhaseProgress, Progress,
+    VerifiedSource, complete, read_recovery, resolve_budget,
 };
 use crate::nzb;
 
@@ -210,6 +212,38 @@ fn pass4_peak_bytes(
     Ok(peak)
 }
 
+/// Estimated decoded article bytes of one pass over the intact source slices. Each pass
+/// counts a whole article on first use, even when only part of it overlaps an intact slice.
+/// The caller checks `set.inputs()` first, so every non-empty source has slices. `None` when
+/// one does not, or when the arithmetic overflows.
+fn source_work(set: &RepairSet<'_>, missing: &[usize], specs: &[PatchSpec]) -> Option<u64> {
+    let mut bytes = 0_u64;
+    for source in set.sources() {
+        if source.slices.is_empty() && source.file.length > 0 {
+            return None;
+        }
+        bytes = bytes.checked_add(source.file.length)?;
+    }
+    // An article that only missing slices touch always has a spec; no pass reads it.
+    for spec in specs {
+        let first = spec.first_slice?;
+        let local = spec.patch.source.range.end.checked_sub(1)? / set.slice_size() as u64;
+        let last = set
+            .sources()
+            .get(spec.source)?
+            .slices
+            .start
+            .checked_add(usize::try_from(local).ok()?)?;
+        let touched = last.checked_sub(first)?.checked_add(1)?;
+        let rebuilt = missing.partition_point(|&index| index <= last)
+            - missing.partition_point(|&index| index < first);
+        if rebuilt == touched {
+            bytes = bytes.checked_sub(spec.length as u64)?;
+        }
+    }
+    Some(bytes)
+}
+
 #[allow(clippy::too_many_arguments)] // Mirrors admitted execution inputs.
 async fn run(
     client: &Arc<Client>,
@@ -228,6 +262,10 @@ async fn run(
         reader.repair_set(id)?
     };
     let parity_files = context.parity.clone();
+    let progress = context.progress.clone();
+    let enter = |phase, total, affected, source_bytes| {
+        Progress::enter(progress.as_deref(), phase, total, affected, source_bytes)
+    };
     // Verification reports every damaged slice; only a repair can stop at the limit.
     let limit = (!verify_only).then_some(MAX_MISSING_SLICES);
     let (layouts, mut budget) = resolve_budget(
@@ -277,6 +315,12 @@ async fn run(
             captured,
         });
     }
+    let step = enter(
+        Phase::Slices,
+        set.inputs().map_or(0, <[_]>::len),
+        None,
+        None,
+    );
     let inputs = set.inputs().ok_or(Error::Unavailable("slice checksums"))?;
     let cached_article = usize::try_from(
         layouts
@@ -299,13 +343,17 @@ async fn run(
     budget.metadata(MAX_DECODED_LEN)?;
     let mut fetching = Fetch {
         width: 1,
+        strict: false,
         source: usize::MAX,
         ready: VecDeque::new(),
+        measured: None,
+        last_used: None,
     };
     let mut missing = Vec::new();
     let mut damaged = BTreeSet::new();
     let mut cached = None;
     for (index, input) in inputs.iter().enumerate() {
+        complete(step.as_deref(), index);
         let (source, _) = set
             .source(index)
             .ok_or(Error::Unavailable("source slice"))?;
@@ -326,7 +374,7 @@ async fn run(
                 &mut fetching,
             )
             .await?
-            .is_some_and(|bytes| input.checksum.matches(set.slice_size() as u64, &bytes))
+            .is_ok_and(|bytes| input.checksum.matches(set.slice_size() as u64, &bytes))
             {
                 continue;
             }
@@ -349,7 +397,10 @@ async fn run(
             }
         }
     }
+    complete(step.as_deref(), inputs.len());
     fetching.ready.clear();
+    // Passes 3 and 4 read only slices that already matched their checksums.
+    fetching.strict = true;
     budget.refund(MAX_DECODED_LEN);
     cached = None;
     budget.refund(cached_article);
@@ -435,6 +486,10 @@ async fn run(
         });
     }
     let pass4_peak = pass4_peak_bytes(&set, &missing, &specs)?;
+    let affected = Some(missing.len());
+    let work = step
+        .as_ref()
+        .and_then(|_| source_work(&set, &missing, &specs));
     // Fail before fetching parity if Pass 4 cannot fit even with single-article reads.
     let pass4_min = pass4_peak
         .checked_add(MAX_DECODED_LEN)
@@ -453,6 +508,7 @@ async fn run(
     if missing.is_empty() {
         budget.metadata(cached_article)?;
     } else {
+        let step = enter(Phase::Recovery, missing.len(), affected, None);
         // Buffered rows may be fewer than the missing slices, or enough in number but
         // dependent over them; either way read only the remaining needed rows.
         let rank_bytes =
@@ -476,6 +532,7 @@ async fn run(
                 }
             }
         }
+        complete(step.as_deref(), owned_rows.len());
         let mut outage = false;
         if !rank.full()
             && let Some(kept) = &supplement.recovery
@@ -490,6 +547,7 @@ async fn run(
                 &mut budget,
             )
             .await?;
+            complete(step.as_deref(), owned_rows.len());
         }
         if !rank.full() {
             let (extra_rows, extra_bytes) = read_recovery(
@@ -520,6 +578,7 @@ async fn run(
             }
             owned_rows.extend(extra_rows);
             owned_bytes += extra_bytes;
+            complete(step.as_deref(), owned_rows.len());
         }
         if outage && !rank.full() {
             return Err(Error::Archive(
@@ -537,6 +596,14 @@ async fn run(
             budget.available().saturating_add(owned_bytes),
             || cancel.is_cancelled(),
         )?;
+        let step = enter(
+            Phase::Reconstruction,
+            inputs.len() - missing.len(),
+            affected,
+            work.and_then(|bytes| bytes.checked_mul(2)),
+        );
+        fetching.measure(step.clone());
+        let mut fed = 0;
         let solver_overhead = solver.workspace_bytes().saturating_sub(owned_bytes);
         budget.metadata(solver_overhead)?;
         let (width, fetch_reserved) = budget.admit_reads(client, 0)?;
@@ -555,7 +622,7 @@ async fn run(
                 &mut fetching,
             )
             .await?
-            .ok_or(Error::Changed("another article became unavailable"))?;
+            .map_err(|unread| unread.late(id, Pass::Reconstruction))?;
             solver
                 .feed(index, &bytes, || cancel.is_cancelled())
                 .map_err(|error| {
@@ -565,6 +632,8 @@ async fn run(
                         error.into()
                     }
                 })?;
+            fed += 1;
+            complete(step.as_deref(), fed);
         }
         fetching.ready.clear();
         fetching.width = 1;
@@ -574,6 +643,8 @@ async fn run(
         recovered = finished.into();
         recovered_bytes = owned_bytes;
     }
+    let step = enter(Phase::Verification, set.sources().len(), affected, work);
+    fetching.measure(step.clone());
     let pass4_extra_peak = pass4_peak.saturating_sub(recovered_bytes);
     let (width, fetch_reserved) = budget.admit_reads(client, pass4_extra_peak)?;
     fetching.width = width;
@@ -604,6 +675,7 @@ async fn run(
                 let body = fetching
                     .body(client, &set, layout, position, &mut budget)
                     .await?
+                    .ok()
                     .ok_or(Error::Unavailable(
                         "complete source verification could not read an article",
                     ))?;
@@ -642,9 +714,7 @@ async fn run(
                     &mut fetching,
                 )
                 .await?
-                .ok_or(Error::Changed(
-                    "an article disappeared during final verification",
-                ))?;
+                .map_err(|unread| unread.late(id, Pass::Verification))?;
                 &fresh
             };
             verifier.push(bytes, || cancel.is_cancelled())?;
@@ -673,6 +743,7 @@ async fn run(
             }
         }
         verified_bytes += verifier.finish(|| cancel.is_cancelled())?.bytes;
+        complete(step.as_deref(), source_idx + 1);
     }
     fetching.ready.clear();
     drop(cached);
@@ -731,6 +802,30 @@ fn proof_bytes(
     })
 }
 
+/// The article that left a slice unread, and why.
+struct Unread {
+    file: Id,
+    range: Range<u64>,
+    damage: Damage,
+}
+
+impl Unread {
+    /// The error for a slice this execution had already verified.
+    fn late(self, set: Id, pass: Pass) -> Error {
+        match self.damage {
+            Damage::Missing => Error::Lost(Loss {
+                pass,
+                set,
+                file: self.file,
+                range: self.range,
+            }),
+            Damage::Corrupt => Error::Changed("an article read earlier is now corrupt"),
+            Damage::Omitted => Error::Changed("a local replacement read earlier is gone"),
+        }
+    }
+}
+
+/// The inner error is damage in the slice; the outer one ends the execution.
 async fn slice(
     client: &Client,
     set: &RepairSet<'_>,
@@ -739,7 +834,7 @@ async fn slice(
     budget: &mut Budget,
     cached: &mut Option<(usize, usize, Body)>,
     fetching: &mut Fetch,
-) -> Result<Option<Vec<u8>>, Error> {
+) -> Result<Result<Vec<u8>, Unread>, Error> {
     let (source, range) = set
         .source(index)
         .ok_or(Error::Unavailable("source slice"))?;
@@ -757,24 +852,57 @@ async fn slice(
             .as_ref()
             .is_none_or(|(file, part, _)| *file != source || *part != position)
         {
-            let Some(body) = fetching.body(client, set, layout, position, budget).await? else {
-                return Ok(None);
+            let body = match fetching.body(client, set, layout, position, budget).await? {
+                Ok(body) => body,
+                Err(damage) => {
+                    return Ok(Err(Unread {
+                        file: layout.file_id(),
+                        range: layout.articles()[position].range.clone(),
+                        damage,
+                    }));
+                }
             };
             *cached = Some((source, position, body));
         }
         let body = &cached.as_ref().expect("body loaded above").2;
         data.extend_from_slice(&body.data[range]);
+        fetching.used(source, position, body.data.len());
     }
-    Ok(Some(data))
+    Ok(Ok(data))
 }
+
+/// One article: its body, the damage that hides it, or an error that is no verdict on it.
+type Read = Result<Result<Body, Damage>, Error>;
 
 struct Fetch {
     width: usize,
+    /// See [`Budget::read_bodies`].
+    strict: bool,
     source: usize,
-    ready: VecDeque<(usize, Result<Option<Body>, Error>)>,
+    /// Reads ahead of the slice pass. Their damage and errors count only once consumed.
+    ready: VecDeque<(usize, Read)>,
+    /// The pass whose source estimate follows the articles it uses.
+    measured: Option<Arc<PhaseProgress>>,
+    /// Source and position of the last article counted. A pass uses articles in order, so
+    /// one pair counts each once.
+    last_used: Option<(usize, usize)>,
 }
 
 impl Fetch {
+    fn measure(&mut self, step: Option<Arc<PhaseProgress>>) {
+        self.measured = step;
+        self.last_used = None;
+    }
+
+    /// Counts an article the measured pass consumed, wherever its body came from.
+    fn used(&mut self, source: usize, position: usize, bytes: usize) {
+        if let Some(step) = &self.measured
+            && self.last_used.replace((source, position)) != Some((source, position))
+        {
+            step.used(bytes);
+        }
+    }
+
     async fn body(
         &mut self,
         client: &Client,
@@ -782,7 +910,7 @@ impl Fetch {
         layout: &Layout,
         position: usize,
         budget: &mut Budget,
-    ) -> Result<Option<Body>, Error> {
+    ) -> Read {
         budget.check()?;
         if self.source == layout.source() {
             while self.ready.front().is_some_and(|(next, _)| *next < position) {
@@ -804,47 +932,54 @@ impl Fetch {
                         .map(|id| (id, Some(article.placement())))
                 })
                 .collect::<Vec<_>>();
-            let mut bodies = budget.bodies(client, &ids).await?.into_iter();
+            let mut bodies = budget
+                .read_bodies(client, &ids, self.strict)
+                .await?
+                .into_iter();
             for index in position..end {
-                let article = &layout.articles()[index];
-                let body = if article.id.is_some() {
-                    match bodies.next().expect("one result per requested article") {
-                        Ok(body) => Ok(Some(body)),
+                let read = match layout.articles()[index].id.as_deref() {
+                    Some(id) => match bodies.next().expect("one result per requested article") {
+                        Ok(body) => Ok(Ok(body)),
+                        // An empty ID names no posted article, so nothing was asked.
+                        Err(Error::Source(ReadError::NotFound)) if id.is_empty() => {
+                            Ok(Err(Damage::Omitted))
+                        }
+                        Err(Error::Source(ReadError::NotFound)) => Ok(Err(Damage::Missing)),
                         Err(Error::Source(
-                            ReadError::NotFound
-                            | ReadError::Yenc(_)
+                            ReadError::Yenc(_)
                             | ReadError::CrcMismatch { .. }
                             | ReadError::TooLarge,
-                        )) => Ok(None),
+                        )) => Ok(Err(Damage::Corrupt)),
                         Err(Error::Source(ReadError::Placement(_))) => {
                             Err(Error::Changed("article layout changed"))
                         }
                         Err(error) => Err(error),
-                    }
-                } else {
-                    Ok(None)
+                    },
+                    None => Ok(Err(Damage::Omitted)),
                 };
-                self.ready.push_back((index, body));
+                self.ready.push_back((index, read));
             }
         }
-        let (_, body) = self
+        let (_, read) = self
             .ready
             .pop_front()
             .expect("requested article queued above");
         let article = &layout.articles()[position];
-        let body = if article.id.is_none() {
-            fetch_article(client, set, layout, position, budget).await?
+        let read = if article.id.is_none() {
+            fetch_article(client, set, layout, position, budget)
+                .await?
+                .ok_or(Damage::Omitted)
         } else {
-            body?
+            read?
         };
-        if body.as_ref().is_some_and(|body| {
+        if read.as_ref().is_ok_and(|body| {
             body.offset != article.range.start
                 || body.data.len() as u64 != article.range.end - article.range.start
                 || body.file_size != set.sources()[layout.source()].file.length
         }) {
             return Err(Error::Changed("article layout changed"));
         }
-        Ok(body)
+        Ok(read)
     }
 }
 

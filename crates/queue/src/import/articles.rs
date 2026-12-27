@@ -5,9 +5,45 @@ use std::future::Future;
 
 use infinidysk_core::trace::Probe;
 use infinidysk_nntp::{Body, Expect, Workload};
+use sha2::{Digest as _, Sha256};
 use tokio::task::JoinSet;
 
 use super::{Error, Job, STAT_ATTEMPTS, WINDOW};
+
+/// What placement keeps of a decoded article copy instead of its bytes.
+#[derive(Clone, Copy)]
+pub(super) struct Placed {
+    pub(super) offset: u64,
+    pub(super) len: u64,
+    /// `None` when the bytes were not hashed, which proves nothing about another copy.
+    pub(super) digest: Option<[u8; 32]>,
+    /// `=ybegin size=`, or 0 when absent. It bounds a file whose first part omits it.
+    pub(super) file_size: u64,
+    /// `=ybegin total=`.
+    pub(super) total: Option<u32>,
+}
+
+/// Copies compare by range and bytes only: two postings of the same bytes may carry
+/// different `=ybegin` headers and still agree.
+impl PartialEq for Placed {
+    fn eq(&self, other: &Self) -> bool {
+        (self.offset, self.len, self.digest) == (other.offset, other.len, other.digest)
+    }
+}
+
+impl Eq for Placed {}
+
+impl std::hash::Hash for Placed {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        (self.offset, self.len, self.digest).hash(state);
+    }
+}
+
+/// Tells copies of one decoded range apart. A valid yEnc CRC does not: each posting
+/// carries its own.
+pub(super) fn digest(data: &[u8]) -> [u8; 32] {
+    Sha256::digest(data).into()
+}
 
 /// Runs `futures` concurrently, returning results in input order. Requests are bounded by
 /// the job's budget in [`fetch`], so nested calls do not multiply it.
@@ -64,10 +100,16 @@ pub(super) async fn position(
     job: &Job,
     id: &str,
     expect: Option<Expect>,
-) -> Result<Option<(u64, u64)>, Error> {
+) -> Result<Option<Placed>, Error> {
     Ok(read(job, id, expect, job.verify_article_offsets)
         .await?
-        .map(|b| (b.offset, b.data.len() as u64)))
+        .map(|b| Placed {
+            offset: b.offset,
+            len: b.data.len() as u64,
+            digest: Some(digest(&b.data)),
+            file_size: b.file_size,
+            total: b.total,
+        }))
 }
 
 async fn read(
@@ -114,6 +156,26 @@ async fn read(
     }
 }
 
+/// A body for a proof, and why the article's patch could not be read. The client hides that
+/// error behind a provider's copy, which can be the wrong one the patch replaces. A lost or
+/// corrupt patch never comes back, so it is no reason to retry.
+pub(super) async fn prove_body(
+    job: &Job,
+    id: &str,
+    expect: Option<Expect>,
+    scan: bool,
+) -> Result<(Option<Body>, Option<Error>), Error> {
+    use infinidysk_nntp::Error as E;
+    let hidden = match job.client.repaired(id, None).await {
+        Ok(Some(body)) if expect.is_none_or(|e| e.admits_body(&body)) => {
+            return Ok((Some(body), None));
+        }
+        Err(error @ (E::RepairUnavailable | E::Repair(_))) => Some(Error::Retry(error)),
+        _ => None,
+    };
+    Ok((read(job, id, expect, scan).await?, hidden))
+}
+
 /// Whether any provider has the article; inconclusive answers are retried.
 pub(super) async fn stat(job: &Job, id: &str, probe: &Probe) -> Result<bool, Error> {
     use infinidysk_nntp::Error as E;
@@ -130,7 +192,8 @@ pub(super) async fn stat(job: &Job, id: &str, probe: &Probe) -> Result<bool, Err
         };
         let found = match repair {
             Ok(Some(_)) => Ok(()),
-            Ok(None) => {
+            // A lost or corrupt repair never comes back: only a provider can have the article.
+            Ok(None) | Err(E::DamagedRepair(_)) => {
                 job.client
                     .provider_stat(id, Workload::Queue, Some(probe))
                     .await

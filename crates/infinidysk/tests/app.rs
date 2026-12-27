@@ -1986,6 +1986,9 @@ async fn serves_every_api_on_one_port_and_applies_settings_live() {
     let mut exp = settings.clone();
     exp["experiments"] = json!(["win-floor"]);
     assert_eq!(restart_required(&exp).await, true);
+    let mut par2 = settings.clone();
+    par2["health"]["par2_repair"] = true.into();
+    assert_eq!(restart_required(&par2).await, true);
     assert_eq!(restart_required(&settings).await, false);
     remote["rclone_rc"] = json!({ "enabled": false, "url": format!("http://{rc}/") });
     assert_eq!(restart_required(&remote).await, false, "off stays off");
@@ -2802,6 +2805,100 @@ async fn rclone_forget_finishes_before_the_owning_arr_is_told() {
     server.await.unwrap().unwrap();
 }
 
+/// A file plays from its playback metadata alone. The NZB it came from is optional, and
+/// only its presence turns the export on.
+#[tokio::test]
+async fn a_file_without_its_nzb_still_plays_and_offers_no_export() {
+    use infinidysk_core::{BlobId, FileMeta, NzbFile, Segment, Segments, blob};
+
+    let scenario = async {
+        let home = ShutdownTempDir::new("nzb-export");
+        let path = home.0.join("app.sqlite");
+        let db = infinidysk_db::Db::connect(&format!("sqlite:{}", path.display()))
+            .await
+            .unwrap();
+        let content = db.item(ItemId::CONTENT).await.unwrap().unwrap();
+        let (mut files, mut articles) = (Vec::new(), Vec::new());
+        for (name, data, kept) in [
+            ("bare.bin", "only playback metadata", false),
+            ("kept.bin", "playback metadata and the NZB", true),
+        ] {
+            let post = infinidysk_testkit::post(name, name, data.as_bytes(), data.len()).remove(0);
+            let meta = FileMeta::Nzb(NzbFile {
+                segments: Segments {
+                    items: vec![Segment {
+                        id: post.message_id.clone(),
+                        size: u32::try_from(data.len()).unwrap(),
+                        fallbacks: Vec::new(),
+                    }],
+                    sizes_trusted: true,
+                    ..Segments::default()
+                },
+                proof: None,
+            });
+            let mut item = Item::child(&content, name, ItemKind::NzbFile).unwrap();
+            item.size = Some(meta.size());
+            let (meta_id, nzb_id) = (BlobId::new(), BlobId::new());
+            item.meta_blob = Some(meta_id);
+            item.nzb_blob = kept.then_some(nzb_id);
+            let blobs = [
+                (meta_id, &*blob::encode_meta(&meta).unwrap()),
+                (nzb_id, &*blob::encode_nzb(NZB.as_bytes()).unwrap()),
+            ];
+            let stored = if kept { &blobs[..] } else { &blobs[..1] };
+            db.insert(std::slice::from_ref(&item), stored)
+                .await
+                .unwrap();
+            files.push((item, data, kept));
+            articles.push(post);
+        }
+        db.close().await;
+
+        let provider = infinidysk_testkit::LoopbackServer::start(articles)
+            .await
+            .unwrap();
+        let port = provider.addr().port();
+        let providers = json!([{"hostname": "127.0.0.1", "port": port, "tls": false}]);
+        let env = [
+            ("INFINIDYSK__PROVIDERS", providers.to_string()),
+            ("INFINIDYSK__MOUNT__FUSE", "false".to_owned()),
+            ("INFINIDYSK__UPDATE__CHECK", "false".to_owned()),
+            ("INFINIDYSK__HEALTH__ENABLED", "false".to_owned()),
+        ];
+        let (addr, cancel, server, _) = launch_at(path, None, env, false).await;
+        for (item, data, kept) in files {
+            let details = format!("/api/v1/files/{}", item.id);
+            let (code, body) = send(addr, &admin_request("GET", &details, "")).await;
+            assert_eq!(code, "HTTP/1.1 200 OK", "{body}");
+            let view: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(view["entry"]["size"], data.len(), "{body}");
+            assert!(view["segments"]["segments"].as_u64() > Some(0), "{body}");
+            assert_eq!(view["has_nzb"], kept, "{body}");
+
+            let export = admin_request("GET", &format!("{details}/nzb"), "");
+            let (code, body) = send(addr, &export).await;
+            if kept {
+                assert_eq!((code.as_str(), body.as_str()), ("HTTP/1.1 200 OK", NZB));
+            } else {
+                assert_eq!(code, "HTTP/1.1 404 Not Found", "{body}");
+            }
+
+            let read = format!(
+                "GET {} HTTP/1.1\r\nHost: x\r\nAuthorization: Basic YWRtaW46cHc=\r\nConnection: close\r\n\r\n",
+                item.path
+            );
+            let (head, body) = exchange(addr, &read).await;
+            assert!(head.starts_with("http/1.1 200 ok"), "{head}");
+            assert_eq!(body, data.as_bytes());
+        }
+        cancel.cancel();
+        server.await.unwrap().unwrap();
+    };
+    tokio::time::timeout(Duration::from_secs(30), scenario)
+        .await
+        .expect("the requests and the shutdown finish in time");
+}
+
 /// Downloads stuck in an Arr queue for a known reason are removed; others are shown.
 async fn queue_management(addr: SocketAddr, database_url: &str) {
     let db = infinidysk_db::Db::connect(database_url).await.unwrap();
@@ -3466,6 +3563,83 @@ async fn a_proxy_patch_changes_only_the_proxy_and_refuses_a_stale_revision() {
     server.await.unwrap().unwrap();
 }
 
+/// PAR2 is off on a fresh install, but queued jobs can still be cancelled, by file or by
+/// job ID. A cancel stops only the chosen job, and a repeated cancel is accepted.
+#[tokio::test]
+async fn queued_par2_jobs_stay_cancellable_with_par2_off() {
+    use infinidysk_core::BlobId;
+    use infinidysk_db::{Db, repair::Owner};
+
+    let home = ShutdownTempDir::new("par2-cancel");
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let (addr, cancel, server, database_url) = launch_at(
+            home.0.join("app.sqlite"),
+            None,
+            [
+                ("INFINIDYSK__MOUNT__FUSE", "false".to_owned()),
+                ("INFINIDYSK__HEALTH__ENABLED", "false".to_owned()),
+                ("INFINIDYSK__UPDATE__CHECK", "false".to_owned()),
+            ],
+            false,
+        )
+        .await;
+        // Answering means the server finished its migrations.
+        let (code, body) = send(addr, &admin_request("GET", "/api/v1/health/par2", "")).await;
+        assert_eq!(code, "HTTP/1.1 200 OK", "{body}");
+        let par2: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(par2["enabled"], false);
+
+        let db = Db::connect(&database_url).await.unwrap();
+        let content = db.item(ItemId::CONTENT).await.unwrap().unwrap();
+        for (name, verify, by_job) in [
+            ("repair-by-file.bin", false, false),
+            ("verify-by-file.bin", true, false),
+            ("repair-by-job.bin", false, true),
+            ("verify-by-job.bin", true, true),
+        ] {
+            let mut item = Item::child(&content, name, ItemKind::NzbFile).unwrap();
+            let (nzb, meta) = (BlobId::new(), BlobId::new());
+            item.nzb_blob = Some(nzb);
+            item.meta_blob = Some(meta);
+            let id = item.id;
+            let owner = Owner::Item(id);
+            db.insert(&[item], &[(nzb, b"nzb"), (meta, b"meta")])
+                .await
+                .unwrap();
+            let target = db.request_par2(owner, verify, 10).await.unwrap().unwrap();
+            let other = db.request_par2(owner, !verify, 10).await.unwrap().unwrap();
+            let path = match (by_job, verify) {
+                (true, _) => format!("/api/v1/health/par2-jobs/{target}"),
+                (false, false) => format!("/api/v1/files/{id}/par2"),
+                (false, true) => format!("/api/v1/files/{id}/verify"),
+            };
+            let delete = admin_request("DELETE", &path, "");
+
+            // Before the cancel, after it, and after a repeat.
+            for (state, reason) in [(0, ""), (6, "cancelled"), (6, "cancelled")] {
+                if state == 6 {
+                    let code = status(addr, &delete).await;
+                    assert_eq!(code, "HTTP/1.1 204 No Content", "{name}");
+                }
+                let job = db.par2_result(owner, verify).await.unwrap().unwrap();
+                assert_eq!((job.id, job.state), (target, state), "{name}");
+                assert_eq!(job.reason, reason, "{name}");
+                assert_eq!((job.attempts, job.started_at), (0, None), "{name}");
+                let job = db.par2_result(owner, !verify).await.unwrap().unwrap();
+                assert_eq!((job.id, job.state), (other, 0), "{name}");
+                assert_eq!(job.updated_at, 10, "{name}");
+                assert_eq!((job.attempts, job.started_at), (0, None), "{name}");
+            }
+        }
+
+        db.close().await;
+        cancel.cancel();
+        server.await.unwrap().unwrap();
+    })
+    .await
+    .unwrap();
+}
+
 /// Adds `n` files that need action in one download folder, oldest first.
 async fn files_that_need_action(db: &infinidysk_db::Db, n: i64) -> Vec<ItemId> {
     use infinidysk_db::{HealthState, HealthStatus, Recheck};
@@ -3992,6 +4166,73 @@ async fn sab_server_stats_reads_the_wired_metrics_store() {
 
     cancel.cancel();
     server.await.unwrap().unwrap();
+}
+
+/// PAR2 repair is off by default, but a start still settles the claims a crash left open.
+#[tokio::test]
+async fn startup_settles_interrupted_repair_claims_with_par2_off() {
+    use infinidysk_core::BlobId;
+    use infinidysk_db::{Db, repair::Owner};
+
+    let root = ShutdownTempDir::new("par2-interrupted");
+    let path = root.0.join("app.sqlite");
+    let db = Db::connect(&format!("sqlite:{}", path.display()))
+        .await
+        .unwrap();
+    let parent = db.item(ItemId::CONTENT).await.unwrap().unwrap();
+    let mut item = Item::child(&parent, "source.bin", ItemKind::NzbFile).unwrap();
+    let (nzb, meta) = (BlobId::new(), BlobId::new());
+    item.nzb_blob = Some(nzb);
+    item.meta_blob = Some(meta);
+    db.insert(&[item.clone()], &[(nzb, b"nzb"), (meta, b"meta")])
+        .await
+        .unwrap();
+    let mut claims = Vec::new();
+    for verify in [false, true] {
+        db.request_par2(Owner::Item(item.id), verify, 10)
+            .await
+            .unwrap()
+            .unwrap();
+        claims.push(
+            db.claim_par2_lane(10, verify, false)
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+    }
+    db.close().await;
+
+    let (addr, cancel, server, url) = launch_at(
+        path,
+        None,
+        [
+            ("INFINIDYSK__MOUNT__FUSE", "false".to_owned()),
+            ("INFINIDYSK__HEALTH__ENABLED", "false".to_owned()),
+        ],
+        false,
+    )
+    .await;
+    let request = admin_request("GET", "/api/v1/status", "");
+    let code = tokio::time::timeout(Duration::from_secs(30), status(addr, &request))
+        .await
+        .unwrap();
+    assert_eq!(code, "HTTP/1.1 200 OK");
+    let db = Db::connect(&url).await.unwrap();
+    let jobs = db.par2_jobs().await.unwrap();
+    assert_eq!(jobs.len(), claims.len(), "startup queues no new work");
+    for claim in claims {
+        let job = jobs.iter().find(|job| job.id == claim.id).unwrap();
+        assert_eq!((job.state, job.attempts, job.started_at), (4, 1, None));
+        // One step closes the old claim; a second would be a new one.
+        assert_eq!(job.claim_generation, claim.claim_generation + 1);
+    }
+    db.close().await;
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(30), server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
 }
 
 struct ShutdownTempDir(std::path::PathBuf);
@@ -4607,9 +4848,39 @@ async fn cache_pin_serves_offline_after_restart_and_releases_only_the_last_sourc
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// Adds `/content/read.bin`, whose segments are the articles of `corpus`.
+async fn seed_read_file(url: &str, corpus: &infinidysk_testkit::Corpus, part_size: usize) {
+    use infinidysk_core::{BlobId, FileMeta, NzbFile, Segment, Segments, blob};
+
+    let db = infinidysk_db::Db::connect(url).await.unwrap();
+    let parent = db.item(ItemId::CONTENT).await.unwrap().unwrap();
+    let mut item = Item::child(&parent, "read.bin", ItemKind::NzbFile).unwrap();
+    let blob_id = BlobId::new();
+    let meta = FileMeta::Nzb(NzbFile {
+        segments: Segments {
+            items: corpus
+                .articles
+                .iter()
+                .map(|a| Segment {
+                    id: a.message_id.clone(),
+                    size: u32::try_from(part_size).unwrap(),
+                    fallbacks: Vec::new(),
+                })
+                .collect(),
+            sizes_trusted: true,
+            ..Segments::default()
+        },
+        proof: None,
+    });
+    item.meta_blob = Some(blob_id);
+    item.size = Some(corpus.data.len() as u64);
+    db.insert(&[item], &[(blob_id, &blob::encode_meta(&meta).unwrap())])
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn saving_provider_settings_during_a_read_does_not_exceed_its_connection_limit() {
-    use infinidysk_core::{BlobId, FileMeta, NzbFile, Segment, Segments, blob};
     use infinidysk_testkit::{Corpus, LoopbackServer};
 
     const PART_SIZE: usize = 16 * 1024;
@@ -4659,32 +4930,7 @@ async fn saving_provider_settings_during_a_read_does_not_exceed_its_connection_l
     assert_eq!(code, "HTTP/1.1 200 OK", "{body}");
     let saved: Value = serde_json::from_str(&body).unwrap();
 
-    // Seed a 3-segment file served over WebDAV.
-    let db = infinidysk_db::Db::connect(&url).await.unwrap();
-    let parent = db.item(ItemId::CONTENT).await.unwrap().unwrap();
-    let mut item = Item::child(&parent, "read.bin", ItemKind::NzbFile).unwrap();
-    let blob_id = BlobId::new();
-    let meta = FileMeta::Nzb(NzbFile {
-        segments: Segments {
-            items: corpus
-                .articles
-                .iter()
-                .map(|a| Segment {
-                    id: a.message_id.clone(),
-                    size: u32::try_from(PART_SIZE).unwrap(),
-                    fallbacks: Vec::new(),
-                })
-                .collect(),
-            sizes_trusted: true,
-            ..Segments::default()
-        },
-        proof: None,
-    });
-    item.meta_blob = Some(blob_id);
-    item.size = Some(corpus.data.len() as u64);
-    db.insert(&[item], &[(blob_id, &blob::encode_meta(&meta).unwrap())])
-        .await
-        .unwrap();
+    seed_read_file(&url, &corpus, PART_SIZE).await;
 
     let read_req = "GET /content/read.bin HTTP/1.1\r\nHost: x\r\nAuthorization: Basic YWRtaW46cHc=\r\nConnection: close\r\n\r\n";
     let read_task = tokio::spawn(async move { exchange(addr, read_req).await });
@@ -4743,6 +4989,92 @@ async fn saving_provider_settings_during_a_read_does_not_exceed_its_connection_l
     assert_eq!(stats["state"], "connected", "{providers}");
     assert_eq!(stats["error"], Value::Null, "{providers}");
     assert_eq!(stats["retry_in_ms"], Value::Null, "{providers}");
+
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+/// An unrelated save sends every provider back through the masked password, so this covers
+/// the whole path from the request to the pools, not only their comparison.
+#[tokio::test]
+async fn saving_an_unrelated_setting_during_a_read_keeps_the_provider_connections() {
+    use infinidysk_testkit::{Corpus, LoopbackServer};
+
+    const PART_SIZE: usize = 16 * 1024;
+    let corpus = Corpus::generate(1025, 3, PART_SIZE);
+    let provider = LoopbackServer::start_limited(corpus.articles.clone(), 2)
+        .await
+        .unwrap();
+    let (a0, r0) = provider.hold_article(&corpus.articles[0].message_id);
+    let (a1, r1) = provider.hold_article(&corpus.articles[1].message_id);
+
+    let (addr, cancel, server, url) = start().await;
+    let patch = async |revision: &Value, changes: Value| -> Value {
+        let request = admin_request(
+            "PATCH",
+            "/api/v1/settings",
+            &json!({"revision": revision, "changes": changes}).to_string(),
+        );
+        let (code, body) = tokio::time::timeout(Duration::from_secs(5), send(addr, &request))
+            .await
+            .unwrap();
+        assert_eq!(code, "HTTP/1.1 200 OK", "{body}");
+        serde_json::from_str(&body).unwrap()
+    };
+    let (code, body) = tokio::time::timeout(
+        Duration::from_secs(5),
+        send(addr, &admin_request("GET", "/api/v1/settings", "")),
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, "HTTP/1.1 200 OK", "{body}");
+    let opened: Value = serde_json::from_str(&body).unwrap();
+    let saved = patch(
+        &opened["revision"],
+        json!({"providers": [{
+            "id": "0190f6c4-0000-7000-8000-0000000000a2",
+            "hostname": "127.0.0.1",
+            "port": provider.addr().port(),
+            "tls": false,
+            "username": "user",
+            "password": "placeholder-provider",
+            "max_connections": 2,
+            "pipeline_depth": 1,
+        }]}),
+    )
+    .await;
+
+    seed_read_file(&url, &corpus, PART_SIZE).await;
+
+    let read = tokio::spawn(async move {
+        exchange(addr, "GET /content/read.bin HTTP/1.1\r\nHost: x\r\nAuthorization: Basic YWRtaW46cHc=\r\nConnection: close\r\n\r\n").await
+    });
+    for arrived in [a0, a1] {
+        tokio::time::timeout(Duration::from_secs(5), arrived)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    assert_eq!(provider.logins(), 2, "both connections carry the read");
+
+    let view = patch(&saved["revision"], json!({"queue": {"concurrency": 3}})).await;
+    assert_eq!(view["settings"]["queue"]["concurrency"], 3);
+
+    // Both connections are busy, so the last article is requested after the save. Pools
+    // replaced by it would log in again for that article.
+    r0.send(()).unwrap();
+    r1.send(()).unwrap();
+    let (head, bytes) = tokio::time::timeout(Duration::from_secs(5), read)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(head.starts_with("http/1.1 200 ok"), "{head}");
+    assert_eq!(bytes, corpus.data);
+    assert_eq!(provider.logins(), 2, "the save kept both connections");
 
     cancel.cancel();
     tokio::time::timeout(Duration::from_secs(5), server)

@@ -1030,15 +1030,31 @@ impl Client {
             .await
     }
 
-    /// Fetch a one-time import probe. Leave the file retryable if a quota kept
-    /// a possible copy unchecked, even when a different backbone returned 430.
-    pub async fn migration_body(&self, message_id: &str) -> Result<Body, Error> {
+    /// [`body`](Self::body) for a one-time import that sizes a file from its articles: one
+    /// without `=ybegin size=` counts as corrupt and the next provider is tried.
+    pub async fn sized_body(&self, message_id: &str) -> Result<Body, Error> {
         let tag = Tag {
             workload: Workload::Queue,
-            migration: true,
+            needs_size: true,
             ..Tag::UNTRACKED
         };
         self.body_tagged(message_id, tag).await
+    }
+
+    /// Fetch a one-time import probe. Leave the file retryable if a quota kept
+    /// a possible copy unchecked, even when a different backbone returned 430.
+    /// Like [`sized_body`](Self::sized_body), it needs the posted file size.
+    pub async fn migration_body(&self, message_id: &str) -> Result<Body, Error> {
+        let tag = Tag {
+            workload: Workload::Queue,
+            strict_quota: true,
+            needs_size: true,
+            ..Tag::UNTRACKED
+        };
+        match self.body_tagged(message_id, tag).await {
+            Err(Error::PartialQuota(_)) => Err(Error::QuotaExhausted),
+            result => result,
+        }
     }
 
     /// [`body`](Self::body), sending decoded bytes to `progress` as they arrive once it is
@@ -1122,7 +1138,8 @@ impl Client {
     }
 
     /// Keep the transfer budget across providers when a repaired layout requires
-    /// a particular copy of a message ID.
+    /// a particular copy of a message ID. Repair places and proves articles by their posted
+    /// file size, so one without it counts as corrupt.
     pub async fn provider_body_placed_within(
         &self,
         message_id: &str,
@@ -1136,6 +1153,30 @@ impl Client {
             workload,
             probe: probe.cloned(),
             run: run.cloned(),
+            needs_size: true,
+            ..Tag::UNTRACKED
+        };
+        self.provider_body_tagged(message_id, tag).await
+    }
+
+    /// [`provider_body_placed_within`](Self::provider_body_placed_within) for a PAR2 repair
+    /// that reads an article again. A miss or corrupt copy is evidence of new damage here,
+    /// so it comes back as [`Error::PartialQuota`] while a provider skipped for its quota
+    /// may still hold the article. An answer from the same backbone covers that provider.
+    pub async fn repair_body(
+        &self,
+        message_id: &str,
+        probe: Option<&Probe>,
+        run: Option<&Arc<RunBudget>>,
+        expect: Option<Expect>,
+    ) -> Result<Body, Error> {
+        let tag = Tag {
+            workload: Workload::Health,
+            probe: probe.cloned(),
+            run: run.cloned(),
+            expect,
+            strict_quota: true,
+            needs_size: true,
             ..Tag::UNTRACKED
         };
         self.provider_body_tagged(message_id, tag).await
@@ -1358,12 +1399,13 @@ impl Client {
             Ok(None) => None,
             Err(error) => Some(error),
         };
-        // A damaged local repair must not hide a provider's copy; report it if none has one.
-        let health = tag.workload == Workload::Health;
+        // A damaged local repair must not hide a provider's copy. If none has one, playback
+        // reports the damage; an import or a check needs the providers' own answer.
+        let playback = tag.workload == Workload::Stream;
         self.provider_body_tagged(message_id, tag)
             .await
             .map_err(|error| match local {
-                Some(Error::DamagedRepair(_)) if health => error,
+                Some(Error::DamagedRepair(_)) if !playback => error,
                 other => other.unwrap_or(error),
             })
     }
@@ -1393,7 +1435,7 @@ impl Client {
     ) -> Result<(), Error> {
         match self.repaired(message_id, None).await {
             Ok(Some(_)) => return Ok(()),
-            Err(Error::DamagedRepair(_)) if workload == Workload::Health => {}
+            Err(Error::DamagedRepair(_)) if workload != Workload::Stream => {}
             // A storage outage is no verdict: a provider may still answer, and its miss
             // must not stand in for the repair that could not be read.
             Err(Error::RepairUnavailable) => {
@@ -1493,6 +1535,8 @@ impl Client {
                 {
                     Err(Error::Unavailable)
                 }
+                // A retired provider is unchecked too, so the answer covers too little.
+                Err(Error::PartialQuota(_)) if retired => Err(Error::QuotaExhausted),
                 other => other,
             };
             if result.is_err()
@@ -1622,6 +1666,11 @@ impl Client {
                 break;
             }
             state.skipped = false;
+            if base.strict_quota && workload == Workload::Health {
+                // The forced pass checks every provider again, and a quota may have reset.
+                state.unchecked_quotas.clear();
+                state.quota_skipped = false;
+            }
         }
         // A misplaced copy outranks another provider's corrupt one: it is the evidence
         // that the layout and the provider disagree.
@@ -1633,7 +1682,7 @@ impl Client {
         };
         // A sibling may have answered after we skipped its exhausted peer.
         let pending_quota = state
-            .migration_quotas
+            .unchecked_quotas
             .iter()
             .any(|backbone| backbone.is_none_or(|name| !state.missed.contains(&name)));
         // ponytail: a request that never reached a provider (all skipped) is not
@@ -1644,14 +1693,15 @@ impl Client {
                 (Error::Unavailable, Some(Arc::clone(stats)))
             }
             Some((error, _)) if error.is_bad_copy() && pending_quota => {
-                (Error::QuotaExhausted, None)
+                (Error::PartialQuota(Box::new(error)), None)
             }
             Some((error, stats)) => (error, Some(Arc::clone(stats))),
             None if retired => (Error::Closed, None),
             None if state.skipped => (Error::Unavailable, None),
-            None if pending_quota || (state.quota_skipped && state.first_miss.is_none()) => {
+            None if state.quota_skipped && state.first_miss.is_none() => {
                 (Error::QuotaExhausted, None)
             }
+            None if pending_quota => (Error::PartialQuota(Box::new(Error::NotFound)), None),
             None => (Error::NotFound, None),
         };
         CascadeOutcome {
@@ -1924,9 +1974,9 @@ struct CascadeState<'a> {
     last_error: Option<(Error, &'a Arc<Stats>)>,
     skipped: bool,
     quota_skipped: bool,
-    /// Only migration probes need to distinguish unchecked backbones from
-    /// those covered by a sibling. A provider without a backbone stands alone.
-    migration_quotas: Vec<Option<&'a str>>,
+    /// Backbones skipped for a quota, under [`Tag::strict_quota`] only. A sibling's
+    /// answer covers its backbone. A provider without a backbone stands alone.
+    unchecked_quotas: Vec<Option<&'a str>>,
     /// Some attempt ended in a provider failure rather than an answer.
     failed: bool,
     /// The first provider that missed or failed, for rescue counts.
@@ -1940,8 +1990,8 @@ struct CascadeState<'a> {
 impl<'a> CascadeState<'a> {
     fn skip_quota(&mut self, tag: &Tag, backbone: Option<&'a str>) {
         self.quota_skipped = true;
-        if tag.migration {
-            self.migration_quotas.push(backbone);
+        if tag.strict_quota {
+            self.unchecked_quotas.push(backbone);
         }
     }
 }

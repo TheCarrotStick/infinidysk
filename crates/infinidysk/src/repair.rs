@@ -11,7 +11,7 @@ pub use publish::Publisher;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use infinidysk_core::repair::Patch;
@@ -68,9 +68,13 @@ pub struct Repairs {
     /// Catalog scans started, so tests can prove reads do not rescan.
     #[cfg(test)]
     scans: std::sync::atomic::AtomicUsize,
+    /// Notified when staging is about to wait for `lifecycle`, before it writes anything.
+    #[cfg(test)]
+    staging: Notify,
     /// Set when repair cleanup or eviction paused to protect an unreadable rollback database.
     cleanup_pause: Mutex<Option<storage::CleanupPause>>,
-    /// Set when an operator retires a rollback database so cleanup runs promptly.
+    /// Set when files may have become unused, or staging needs their room, so cleanup
+    /// runs promptly.
     cleanup_due: AtomicBool,
     cleanup_wake: Arc<Notify>,
     /// A publication while copying is busy leaves one wake for the next pass.
@@ -81,6 +85,9 @@ pub struct Repairs {
     trim_urgent: AtomicBool,
     /// Storage deferrals per job: their backoff and any known space shortfall. Lost on restart.
     blocked: Mutex<HashMap<uuid::Uuid, worker::Deferral>>,
+    /// The latest attempt of the repair lane (0) and the availability lane (1), for its live
+    /// phase. The attempt owns it, so a slot is empty once its attempt ends.
+    active: [Mutex<Weak<worker::Active>>; 2],
     /// Held by tests to stop the worker before its next cancellation poll.
     #[cfg(test)]
     poll_gate: tokio::sync::Mutex<()>,
@@ -130,6 +137,8 @@ fn install_with(
         refresh: Arc::new(tokio::sync::Mutex::new(())),
         #[cfg(test)]
         scans: std::sync::atomic::AtomicUsize::new(0),
+        #[cfg(test)]
+        staging: Notify::new(),
         cleanup_pause: Mutex::new(None),
         cleanup_due: AtomicBool::new(false),
         cleanup_wake: Arc::new(Notify::new()),
@@ -137,6 +146,7 @@ fn install_with(
         trim_wake: Notify::new(),
         trim_urgent: AtomicBool::new(false),
         blocked: Mutex::new(HashMap::new()),
+        active: Default::default(),
         #[cfg(test)]
         poll_gate: tokio::sync::Mutex::new(()),
         bucket,
@@ -229,10 +239,15 @@ impl Repairs {
     /// Asks the repair worker to recheck rollback copies and clean up unused repairs soon,
     /// and idle trim to free room for staging without waiting out its pause.
     pub fn wake_cleanup(&self) {
-        self.cleanup_due.store(true, Ordering::Release);
-        self.cleanup_wake.notify_one();
+        self.wake_local_cleanup();
         self.trim_urgent.store(true, Ordering::Release);
         self.trim_wake.notify_one();
+    }
+
+    /// Asks only the repair worker to clean up unused repairs soon.
+    fn wake_local_cleanup(&self) {
+        self.cleanup_due.store(true, Ordering::Release);
+        self.cleanup_wake.notify_one();
     }
 
     pub(super) fn take_cleanup_wake(&self) -> bool {
