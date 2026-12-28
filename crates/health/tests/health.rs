@@ -5096,7 +5096,7 @@ async fn fake_holyarr(state: &str, file: i64, log: &Log) -> watch::Receiver<Vec<
 /// A fresh database with one video imported, `file` recorded as the HolyArrs library
 /// file the Arr holds for it, and the item set to repairing. The returned server backs
 /// the health client the repair never reads.
-async fn holyarr_setup(file: i64) -> (LoopbackServer, Db, Item, JobId) {
+async fn holyarr_setup(file: i64) -> (LoopbackServer, TestDb, Item, JobId) {
     let (articles, len) = mkv("holyarr-repair");
     let server = LoopbackServer::start(articles.clone()).await.unwrap();
     let (db, item, job) = import(&server, &articles, len).await;
